@@ -1,0 +1,86 @@
+name: Prebuilt Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prebuilt-test
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: make test
+
+      - name: Build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          targets=(
+            "linux amd64"
+            "windows amd64"
+            "darwin amd64"
+            "darwin arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+
+            stage_dir="dist/stage/${goos}-${goarch}"
+            mkdir -p "$stage_dir"
+
+            bin_name="rimetail${ext}"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "${stage_dir}/${bin_name}" .
+
+            archive_base="rimetail-${goos}-${goarch}"
+            if [ "$goos" = "windows" ]; then
+              (cd "$stage_dir" && zip -q "../../${archive_base}.zip" "$bin_name")
+            else
+              tar -czf "dist/${archive_base}.tar.gz" -C "$stage_dir" "$bin_name"
+            fi
+          done
+
+          rm -rf dist/stage
+          (cd dist && sha256sum rimetail-* > checksums.txt)
+          ls -la dist
+
+      - name: Publish to prebuilt-test release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: prebuilt-test
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes
+          fi
+
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+
+          gh release create "$TAG" dist/* \
+            --prerelease \
+            --title "$TAG" \
+            --notes "Prebuilt test artifacts for commit ${GITHUB_SHA:0:7}."
