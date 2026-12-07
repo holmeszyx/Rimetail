@@ -62,4 +62,14 @@ var (
 
 	progressTrackStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#CBD5E1", Dark: "#334155"})
+
+	activeTabStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
+			Background(lipgloss.AdaptiveColor{Light: "#CCFBF1", Dark: "#1E3A3A"}).
+			Padding(0, 1)
+
+	inactiveTabStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}).
+				Padding(0, 1)
 )

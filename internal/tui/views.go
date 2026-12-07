@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -10,7 +11,7 @@ import (
 
 func (m Model) View() string {
 	var b strings.Builder
-	b.WriteString(m.renderLine(titleStyle, "rimetail · RIME Scheme Deployer"))
+	b.WriteString(m.renderLine(titleStyle, "rimetail · RIME Scheme & Model Deployer"))
 	b.WriteString("\n")
 
 	switch m.state {
@@ -18,6 +19,8 @@ func (m Model) View() string {
 		b.WriteString(m.viewList())
 	case viewAddRepo:
 		b.WriteString(m.viewAddRepo())
+	case viewAddModel:
+		b.WriteString(m.viewAddModel())
 	case viewEditTarget:
 		b.WriteString(m.viewEditTarget())
 	case viewConfirm:
@@ -71,31 +74,68 @@ func (m Model) viewList() string {
 	b.WriteString(m.renderBox(infoBox))
 	b.WriteString("\n")
 
-	b.WriteString(m.renderLine(labelStyle, "Scheme Repositories"))
+	schemesTab := inactiveTabStyle.Render("Scheme Repositories")
+	modelsTab := inactiveTabStyle.Render("Language Models")
+	if m.activeTab == tabSchemes {
+		schemesTab = activeTabStyle.Render("Scheme Repositories")
+	} else {
+		modelsTab = activeTabStyle.Render("Language Models")
+	}
+	b.WriteString(m.renderLine(lipgloss.NewStyle(), schemesTab+" "+modelsTab))
 	b.WriteString("\n\n")
 
-	repos := m.repos()
-	for i, repo := range repos {
-		badgeText := "[custom]"
-		badge := customBadgeStyle.Render(badgeText)
-		if repo.Builtin {
-			badgeText = "[builtin]"
-			badge = builtinBadgeStyle.Render(badgeText)
-		}
+	if m.activeTab == tabSchemes {
+		repos := m.repos()
+		for i, repo := range repos {
+			badgeText := "[custom]"
+			badge := customBadgeStyle.Render(badgeText)
+			if repo.Builtin {
+				badgeText = "[builtin]"
+				badge = builtinBadgeStyle.Render(badgeText)
+			}
 
-		branch := ""
-		if repo.Branch != "" {
-			branch = fmt.Sprintf(" (%s)", repo.Branch)
-		}
+			branch := ""
+			if repo.Branch != "" {
+				branch = fmt.Sprintf(" (%s)", repo.Branch)
+			}
 
-		if i == m.cursor {
-			plain := fmt.Sprintf("> %s %s %s%s", repo.Name, badgeText, repo.URL, branch)
-			b.WriteString(m.renderLine(selectedRowStyle, plain))
-		} else {
-			line := fmt.Sprintf("  %s %s %s%s", repo.Name, badge, urlStyle.Render(repo.URL), subtitleStyle.Render(branch))
-			b.WriteString(m.renderLine(normalRowStyle, line))
+			if i == m.cursor {
+				plain := fmt.Sprintf("> %s %s %s%s", repo.Name, badgeText, repo.URL, branch)
+				b.WriteString(m.renderLine(selectedRowStyle, plain))
+			} else {
+				line := fmt.Sprintf("  %s %s %s%s", repo.Name, badge, urlStyle.Render(repo.URL), subtitleStyle.Render(branch))
+				b.WriteString(m.renderLine(normalRowStyle, line))
+			}
+			b.WriteString("\n")
 		}
-		b.WriteString("\n")
+	} else {
+		models := m.models()
+		for i, model := range models {
+			badgeText := "[custom]"
+			badge := customBadgeStyle.Render(badgeText)
+			if model.Builtin {
+				badgeText = "[builtin]"
+				badge = builtinBadgeStyle.Render(badgeText)
+			}
+
+			displayURL := model.SourceURL
+			if displayURL == "" {
+				displayURL = model.DownloadURL
+			}
+			fileTag := ""
+			if fn := model.TargetFilename(); fn != "" {
+				fileTag = fmt.Sprintf(" (%s)", fn)
+			}
+
+			if i == m.modelCursor {
+				plain := fmt.Sprintf("> %s %s %s%s", model.Name, badgeText, displayURL, fileTag)
+				b.WriteString(m.renderLine(selectedRowStyle, plain))
+			} else {
+				line := fmt.Sprintf("  %s %s %s%s", model.Name, badge, urlStyle.Render(displayURL), subtitleStyle.Render(fileTag))
+				b.WriteString(m.renderLine(normalRowStyle, line))
+			}
+			b.WriteString("\n")
+		}
 	}
 
 	if m.errMsg != "" {
@@ -108,7 +148,7 @@ func (m Model) viewList() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderLine(helpStyle, "↑/↓ navigate · enter deploy · b toggle backup · a add repo · d delete custom · t set RIME dir · q quit"))
+	b.WriteString(m.renderLine(helpStyle, "↑/↓ navigate · ←/→/tab switch · enter deploy · b backup · a add · d delete · t RIME dir · q quit"))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -126,6 +166,32 @@ func (m Model) viewAddRepo() string {
 			prefix = "> "
 		}
 		b.WriteString(fmt.Sprintf("%s%s %s\n", prefix, labelStyle.Render(labels[i]), m.addInputs[i].View()))
+	}
+
+	if m.errMsg != "" {
+		b.WriteString("\n")
+		b.WriteString(m.renderLine(errStyle, "Error: "+m.errMsg))
+		b.WriteString("\n")
+	}
+
+	b.WriteString(m.renderLine(helpStyle, "tab/↑/↓ switch field · enter next/save · ctrl+s save · esc cancel"))
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (m Model) viewAddModel() string {
+	var b strings.Builder
+
+	b.WriteString(m.renderLine(labelStyle, "Add Custom RIME Language Model"))
+	b.WriteString("\n\n")
+
+	labels := [3]string{"Name:  ", "URL:   ", "File:  "}
+	for i := range m.addModelInputs {
+		prefix := "  "
+		if i == m.addModelFocus {
+			prefix = "> "
+		}
+		b.WriteString(fmt.Sprintf("%s%s %s\n", prefix, labelStyle.Render(labels[i]), m.addModelInputs[i].View()))
 	}
 
 	if m.errMsg != "" {
@@ -161,14 +227,34 @@ func (m Model) viewEditTarget() string {
 func (m Model) viewConfirm() string {
 	var b strings.Builder
 
-	branch := m.activeRepo.Branch
-	if branch == "" {
-		branch = "auto (main / master)"
-	}
-
 	backupText := subtitleStyle.Render("OFF (default)")
 	if m.backup {
 		backupText = okStyle.Render("ON (will create timestamped backup)")
+	}
+
+	if m.activeKind == deployKindModel {
+		filename := m.activeModel.TargetFilename()
+		var lines []string
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Model:        "), valueStyle.Render(m.activeModel.Name)))
+		if m.activeModel.SourceURL != "" {
+			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Source:       "), urlStyle.Render(m.activeModel.SourceURL)))
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Download URL: "), urlStyle.Render(m.activeModel.DownloadURL)))
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Target File:  "), valueStyle.Render(filepath.Join(m.targetDir, filename))))
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup:       "), backupText))
+
+		b.WriteString(m.renderBox(strings.Join(lines, "\n")))
+		b.WriteString("\n")
+		b.WriteString(m.renderLine(subtitleStyle, "Existing file with the same name will be replaced. Protected user RIME files will NOT be modified."))
+		b.WriteString("\n")
+		b.WriteString(m.renderLine(helpStyle, "enter/y confirm & deploy · b toggle backup · esc/n back"))
+		b.WriteString("\n")
+		return b.String()
+	}
+
+	branch := m.activeRepo.Branch
+	if branch == "" {
+		branch = "auto (main / master)"
 	}
 
 	summary := fmt.Sprintf(
@@ -354,7 +440,13 @@ func (m Model) viewResult() string {
 		b.WriteString("\n\n")
 		b.WriteString(m.renderBox(m.lastErr.Error()))
 		b.WriteString("\n")
-		b.WriteString(m.renderLine(helpStyle, "enter/esc back · q quit"))
+		if m.cachedDownload != nil {
+			b.WriteString(m.renderLine(subtitleStyle, "Downloaded artifacts are cached locally — press 'r' to retry deploy without redownloading."))
+			b.WriteString("\n")
+			b.WriteString(m.renderLine(helpStyle, "r retry deploy · enter/esc back · q quit"))
+		} else {
+			b.WriteString(m.renderLine(helpStyle, "r retry · enter/esc back · q quit"))
+		}
 		b.WriteString("\n")
 		return b.String()
 	}
@@ -363,16 +455,32 @@ func (m Model) viewResult() string {
 	b.WriteString("\n\n")
 
 	var lines []string
-	lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Repository:      "), valueStyle.Render(m.activeRepo.Name)))
-	lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Target Dir:      "), valueStyle.Render(m.targetDir)))
-	if m.lastResult != nil {
-		lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Files Deployed:  "), m.lastResult.DeployedFiles))
-		lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Custom Preserved:"), len(m.lastResult.SkippedProtected)))
-		lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Metadata Skipped:"), m.lastResult.SkippedMetadata))
-		if m.lastResult.BackupDir != "" {
-			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), okStyle.Render(m.lastResult.BackupDir)))
-		} else {
-			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), subtitleStyle.Render("none")))
+	if m.activeKind == deployKindModel {
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Language Model:  "), valueStyle.Render(m.activeModel.Name)))
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Target Dir:      "), valueStyle.Render(m.targetDir)))
+		if fn := m.activeModel.TargetFilename(); fn != "" && !strings.HasSuffix(strings.ToLower(fn), ".zip") {
+			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Model File:      "), valueStyle.Render(fn)))
+		}
+		if m.lastResult != nil {
+			lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Files Deployed:  "), m.lastResult.DeployedFiles))
+			if m.lastResult.BackupDir != "" {
+				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), okStyle.Render(m.lastResult.BackupDir)))
+			} else {
+				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), subtitleStyle.Render("none")))
+			}
+		}
+	} else {
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Repository:      "), valueStyle.Render(m.activeRepo.Name)))
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Target Dir:      "), valueStyle.Render(m.targetDir)))
+		if m.lastResult != nil {
+			lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Files Deployed:  "), m.lastResult.DeployedFiles))
+			lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Custom Preserved:"), len(m.lastResult.SkippedProtected)))
+			lines = append(lines, fmt.Sprintf("%s %d", labelStyle.Render("Metadata Skipped:"), m.lastResult.SkippedMetadata))
+			if m.lastResult.BackupDir != "" {
+				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), okStyle.Render(m.lastResult.BackupDir)))
+			} else {
+				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), subtitleStyle.Render("none")))
+			}
 		}
 	}
 	b.WriteString(m.renderBox(strings.Join(lines, "\n")))
@@ -388,7 +496,17 @@ func (m Model) viewResult() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderLine(warnStyle, "Next step: trigger Re-deploy in your RIME input method to apply the updated scheme."))
+	nextStep := "Next step: trigger Re-deploy in your RIME input method to apply the updated scheme."
+	if m.activeKind == deployKindModel {
+		fn := m.activeModel.TargetFilename()
+		if strings.HasSuffix(strings.ToLower(fn), ".gram") {
+			modelID := strings.TrimSuffix(fn, filepath.Ext(fn))
+			nextStep = fmt.Sprintf("Next step: ensure grammar/language is set to %s in your RIME schema and trigger Re-deploy.", modelID)
+		} else {
+			nextStep = "Next step: trigger Re-deploy in your RIME input method to apply the language model."
+		}
+	}
+	b.WriteString(m.renderLine(warnStyle, nextStep))
 	b.WriteString("\n")
 	b.WriteString(m.renderLine(helpStyle, "enter/esc back to list · q quit"))
 	b.WriteString("\n")

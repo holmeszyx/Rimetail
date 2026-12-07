@@ -115,3 +115,148 @@ func TestAddAndRemoveCustomRepo(t *testing.T) {
 		t.Fatalf("expected 0 custom repos after removal, got %d", len(cfg.CustomRepos))
 	}
 }
+
+func TestAllLanguageModelsIncludesBuiltin(t *testing.T) {
+	all := AllLanguageModels(Config{})
+	if len(all) == 0 {
+		t.Fatal("expected at least one builtin language model")
+	}
+	got := all[0]
+	if !got.Builtin {
+		t.Fatal("expected first language model to be builtin")
+	}
+	if got.SourceURL != "https://github.com/amzxyz/rime-wanxiang-data/releases#release-LTS" {
+		t.Fatalf("builtin SourceURL = %q", got.SourceURL)
+	}
+	if got.DownloadURL != "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram" {
+		t.Fatalf("builtin DownloadURL = %q", got.DownloadURL)
+	}
+	if got.TargetFilename() != "wanxiang-lts-zh-hans.gram" {
+		t.Fatalf("builtin TargetFilename() = %q, want wanxiang-lts-zh-hans.gram", got.TargetFilename())
+	}
+}
+
+func TestAddAndRemoveCustomLanguageModel(t *testing.T) {
+	tests := []struct {
+		name    string
+		model   LanguageModel
+		wantErr bool
+	}{
+		{
+			name: "valid gram url auto filename",
+			model: LanguageModel{
+				Name:        "wanxiang-pro",
+				DownloadURL: "https://example.com/models/wanxiang-pro.gram",
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid custom filename override",
+			model: LanguageModel{
+				Name:        "custom-model",
+				SourceURL:   "https://example.com/releases",
+				DownloadURL: "https://example.com/download?id=123",
+				Filename:    "custom.gram",
+			},
+			wantErr: false,
+		},
+		{
+			name: "empty name",
+			model: LanguageModel{
+				Name:        "",
+				DownloadURL: "https://example.com/model.gram",
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid download scheme",
+			model: LanguageModel{
+				Name:        "ftp-model",
+				DownloadURL: "ftp://example.com/model.gram",
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid source url",
+			model: LanguageModel{
+				Name:        "bad-source",
+				SourceURL:   "not-a-url",
+				DownloadURL: "https://example.com/model.gram",
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing filename on root url",
+			model: LanguageModel{
+				Name:        "no-file",
+				DownloadURL: "https://example.com/",
+			},
+			wantErr: true,
+		},
+		{
+			name: "path traversal filename",
+			model: LanguageModel{
+				Name:        "evil",
+				DownloadURL: "https://example.com/model.gram",
+				Filename:    "../evil.gram",
+			},
+			wantErr: true,
+		},
+		{
+			name: "duplicate builtin name",
+			model: LanguageModel{
+				Name:        "wanxiang-lts-zh-hans",
+				DownloadURL: "https://example.com/other.gram",
+			},
+			wantErr: true,
+		},
+		{
+			name: "duplicate builtin download url",
+			model: LanguageModel{
+				Name:        "dup-url",
+				DownloadURL: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			err := AddCustomLanguageModel(&cfg, tc.model)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("AddCustomLanguageModel() err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "config.json"))
+	var cfg Config
+	if err := AddCustomLanguageModel(&cfg, LanguageModel{
+		Name:        "custom-gram",
+		DownloadURL: "https://example.com/custom.gram",
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(loaded.CustomModels) != 1 || loaded.CustomModels[0].Name != "custom-gram" || loaded.CustomModels[0].Builtin {
+		t.Fatalf("unexpected loaded custom models: %+v", loaded.CustomModels)
+	}
+
+	if err := RemoveCustomLanguageModel(&loaded, "wanxiang-lts-zh-hans"); err == nil {
+		t.Fatal("expected error when removing builtin language model")
+	}
+	if err := RemoveCustomLanguageModel(&loaded, "custom-gram"); err != nil {
+		t.Fatalf("RemoveCustomLanguageModel failed: %v", err)
+	}
+	if len(loaded.CustomModels) != 0 {
+		t.Fatalf("expected 0 custom models after removal, got %d", len(loaded.CustomModels))
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -22,9 +23,36 @@ type Repo struct {
 	Builtin bool   `json:"-"`
 }
 
+type LanguageModel struct {
+	Name        string `json:"name"`
+	SourceURL   string `json:"source_url,omitempty"`
+	DownloadURL string `json:"download_url"`
+	Filename    string `json:"filename,omitempty"`
+	Builtin     bool   `json:"-"`
+}
+
+func (m LanguageModel) TargetFilename() string {
+	if name := strings.TrimSpace(m.Filename); name != "" {
+		return name
+	}
+	u, err := url.Parse(strings.TrimSpace(m.DownloadURL))
+	if err != nil {
+		return ""
+	}
+	base := path.Base(u.Path)
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	if unescaped, err := url.PathUnescape(base); err == nil {
+		base = unescaped
+	}
+	return strings.TrimSpace(base)
+}
+
 type Config struct {
-	CustomRepos []Repo `json:"custom_repos"`
-	RimeDataDir string `json:"rime_data_dir,omitempty"`
+	CustomRepos  []Repo          `json:"custom_repos"`
+	CustomModels []LanguageModel `json:"custom_models,omitempty"`
+	RimeDataDir  string          `json:"rime_data_dir,omitempty"`
 }
 
 type Store struct {
@@ -38,6 +66,18 @@ func BuiltinRepos() []Repo {
 			URL:     "https://github.com/Mintimate/oh-my-rime",
 			Branch:  "main",
 			Builtin: true,
+		},
+	}
+}
+
+func BuiltinLanguageModels() []LanguageModel {
+	return []LanguageModel{
+		{
+			Name:        "wanxiang-lts-zh-hans",
+			SourceURL:   "https://github.com/amzxyz/rime-wanxiang-data/releases#release-LTS",
+			DownloadURL: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+			Filename:    "wanxiang-lts-zh-hans.gram",
+			Builtin:     true,
 		},
 	}
 }
@@ -69,6 +109,9 @@ func (s *Store) Load() (Config, error) {
 	}
 	for i := range cfg.CustomRepos {
 		cfg.CustomRepos[i].Builtin = false
+	}
+	for i := range cfg.CustomModels {
+		cfg.CustomModels[i].Builtin = false
 	}
 	return cfg, nil
 }
@@ -117,6 +160,17 @@ func AllRepos(cfg Config) []Repo {
 	return all
 }
 
+func AllLanguageModels(cfg Config) []LanguageModel {
+	builtins := BuiltinLanguageModels()
+	all := make([]LanguageModel, 0, len(builtins)+len(cfg.CustomModels))
+	all = append(all, builtins...)
+	for _, m := range cfg.CustomModels {
+		m.Builtin = false
+		all = append(all, m)
+	}
+	return all
+}
+
 func AddCustomRepo(cfg *Config, repo Repo) error {
 	repo.Name = strings.TrimSpace(repo.Name)
 	repo.URL = strings.TrimSpace(repo.URL)
@@ -126,7 +180,7 @@ func AddCustomRepo(cfg *Config, repo Repo) error {
 	if repo.Name == "" {
 		return errors.New("repository name is required")
 	}
-	if err := validateRepoURL(repo.URL); err != nil {
+	if err := validateHTTPURL(repo.URL, "repository URL"); err != nil {
 		return err
 	}
 
@@ -160,19 +214,84 @@ func RemoveCustomRepo(cfg *Config, name string) error {
 	return fmt.Errorf("repository %q not found", name)
 }
 
-func validateRepoURL(raw string) error {
+func AddCustomLanguageModel(cfg *Config, model LanguageModel) error {
+	model.Name = strings.TrimSpace(model.Name)
+	model.SourceURL = strings.TrimSpace(model.SourceURL)
+	model.DownloadURL = strings.TrimSpace(model.DownloadURL)
+	model.Filename = strings.TrimSpace(model.Filename)
+	model.Builtin = false
+
+	if model.Name == "" {
+		return errors.New("language model name is required")
+	}
+	if err := validateHTTPURL(model.DownloadURL, "download URL"); err != nil {
+		return err
+	}
+	if model.SourceURL != "" {
+		if err := validateHTTPURL(model.SourceURL, "source URL"); err != nil {
+			return err
+		}
+	}
+
+	filename := model.TargetFilename()
+	if err := ValidateModelFilename(filename); err != nil {
+		return err
+	}
+
+	normURL := normalizeDownloadURL(model.DownloadURL)
+	for _, existing := range AllLanguageModels(*cfg) {
+		if strings.EqualFold(existing.Name, model.Name) {
+			return fmt.Errorf("language model %q already exists", model.Name)
+		}
+		if normalizeDownloadURL(existing.DownloadURL) == normURL {
+			return fmt.Errorf("language model download URL %q already exists", model.DownloadURL)
+		}
+	}
+
+	cfg.CustomModels = append(cfg.CustomModels, model)
+	return nil
+}
+
+func RemoveCustomLanguageModel(cfg *Config, name string) error {
+	for _, b := range BuiltinLanguageModels() {
+		if strings.EqualFold(b.Name, name) {
+			return fmt.Errorf("cannot remove builtin language model %q", b.Name)
+		}
+	}
+
+	for i, m := range cfg.CustomModels {
+		if strings.EqualFold(m.Name, name) {
+			cfg.CustomModels = append(cfg.CustomModels[:i], cfg.CustomModels[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("language model %q not found", name)
+}
+
+func ValidateModelFilename(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("language model filename could not be determined from URL; specify a filename")
+	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid language model filename %q", name)
+	}
+	return nil
+}
+
+func validateHTTPURL(raw, field string) error {
 	if raw == "" {
-		return errors.New("repository URL is required")
+		return fmt.Errorf("%s is required", field)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("invalid repository URL: %w", err)
+		return fmt.Errorf("invalid %s: %w", field, err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return errors.New("repository URL must use http or https")
+		return fmt.Errorf("%s must use http or https", field)
 	}
 	if u.Host == "" {
-		return errors.New("repository URL must include a host")
+		return fmt.Errorf("%s must include a host", field)
 	}
 	return nil
 }
@@ -181,5 +300,11 @@ func normalizeURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimSuffix(s, "/")
 	s = strings.TrimSuffix(s, ".git")
+	return strings.ToLower(s)
+}
+
+func normalizeDownloadURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimSuffix(s, "/")
 	return strings.ToLower(s)
 }

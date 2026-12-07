@@ -44,9 +44,85 @@ type Downloader struct {
 func New() *Downloader {
 	return &Downloader{
 		Client: &http.Client{
-			Timeout: 5 * time.Minute,
+			Timeout: 15 * time.Minute,
 		},
 	}
+}
+
+func (d *Downloader) DownloadModel(ctx context.Context, model config.LanguageModel, onProgress ProgressFunc) (*Result, error) {
+	rawURL := strings.TrimSpace(model.DownloadURL)
+	if rawURL == "" {
+		return nil, errors.New("language model download URL is empty")
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse language model URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, errors.New("language model URL must include a host")
+	}
+
+	filename := model.TargetFilename()
+	if err := config.ValidateModelFilename(filename); err != nil {
+		return nil, err
+	}
+
+	client := d.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+
+	tempRoot, err := os.MkdirTemp("", "rimetail-model-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(tempRoot)
+	}
+
+	destPath := filepath.Join(tempRoot, filename)
+	written, _, err := downloadFile(ctx, client, rawURL, destPath, onProgress)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	if strings.HasSuffix(strings.ToLower(filename), ".zip") {
+		if onProgress != nil {
+			onProgress(Progress{
+				Stage:      StageExtracting,
+				Downloaded: written,
+				Total:      written,
+			})
+		}
+		extractDir := filepath.Join(tempRoot, "extracted")
+		if err := extractZip(destPath, extractDir); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("extract archive: %w", err)
+		}
+		modelRoot, err := resolveExtractedRoot(extractDir)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		return &Result{
+			Dir:        modelRoot,
+			ArchiveURL: rawURL,
+			Bytes:      written,
+			Cleanup:    cleanup,
+		}, nil
+	}
+
+	return &Result{
+		Dir:        tempRoot,
+		ArchiveURL: rawURL,
+		Bytes:      written,
+		Cleanup:    cleanup,
+	}, nil
 }
 
 func (d *Downloader) Download(ctx context.Context, repo config.Repo, onProgress ProgressFunc) (*Result, error) {

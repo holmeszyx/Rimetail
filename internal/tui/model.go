@@ -21,14 +21,30 @@ type viewState int
 const (
 	viewList viewState = iota
 	viewAddRepo
+	viewAddModel
 	viewEditTarget
 	viewConfirm
 	viewDeploying
 	viewResult
 )
 
+type listTab int
+
+const (
+	tabSchemes listTab = iota
+	tabModels
+)
+
+type deployTargetKind int
+
+const (
+	deployKindRepo deployTargetKind = iota
+	deployKindModel
+)
+
 type Runner interface {
 	Download(ctx context.Context, repo config.Repo, onProgress downloader.ProgressFunc) (*downloader.Result, error)
+	DownloadModel(ctx context.Context, model config.LanguageModel, onProgress downloader.ProgressFunc) (*downloader.Result, error)
 	Deploy(opts deployer.Options) (*deployer.Result, error)
 }
 
@@ -42,6 +58,10 @@ func NewDefaultRunner() *DefaultRunner {
 
 func (r *DefaultRunner) Download(ctx context.Context, repo config.Repo, onProgress downloader.ProgressFunc) (*downloader.Result, error) {
 	return r.Downloader.Download(ctx, repo, onProgress)
+}
+
+func (r *DefaultRunner) DownloadModel(ctx context.Context, model config.LanguageModel, onProgress downloader.ProgressFunc) (*downloader.Result, error) {
+	return r.Downloader.DownloadModel(ctx, model, onProgress)
 }
 
 func (r *DefaultRunner) Deploy(opts deployer.Options) (*deployer.Result, error) {
@@ -66,6 +86,7 @@ type deployEventMsg struct {
 	filesDone   int
 	filesTotal  int
 	result      *deployer.Result
+	download    *downloader.Result
 	err         error
 	done        bool
 }
@@ -79,20 +100,28 @@ type Model struct {
 	width  int
 	height int
 
-	state  viewState
-	cursor int
-	backup bool // off by default
+	state       viewState
+	activeTab   listTab
+	cursor      int
+	modelCursor int
+	backup      bool // off by default
 
 	// Add repo form inputs: 0=name, 1=url, 2=branch.
 	addInputs [3]textinput.Model
 	addFocus  int
+
+	// Add language model form inputs: 0=name, 1=download url, 2=filename.
+	addModelInputs [3]textinput.Model
+	addModelFocus  int
 
 	// Edit target directory input.
 	targetInput textinput.Model
 
 	// Active deploy state.
 	spin        spinner.Model
+	activeKind  deployTargetKind
 	activeRepo  config.Repo
+	activeModel config.LanguageModel
 	phase       deployPhase
 	deployStage string
 	dlStart     time.Time
@@ -105,8 +134,9 @@ type Model struct {
 	cancelFn    context.CancelFunc
 
 	// Result state.
-	lastResult *deployer.Result
-	lastErr    error
+	lastResult     *deployer.Result
+	lastErr        error
+	cachedDownload *downloader.Result
 
 	// Transient feedback on list/form screens.
 	statusMsg string
@@ -136,21 +166,37 @@ func NewModel(store *config.Store, cfg config.Config, targetDir string, runner R
 	branchIn.CharLimit = 64
 	branchIn.Width = 48
 
+	modelNameIn := textinput.New()
+	modelNameIn.Placeholder = "e.g. wanxiang-pro"
+	modelNameIn.CharLimit = 64
+	modelNameIn.Width = 48
+
+	modelURLIn := textinput.New()
+	modelURLIn.Placeholder = "https://.../model.gram"
+	modelURLIn.CharLimit = 256
+	modelURLIn.Width = 48
+
+	modelFileIn := textinput.New()
+	modelFileIn.Placeholder = "optional (auto from URL)"
+	modelFileIn.CharLimit = 128
+	modelFileIn.Width = 48
+
 	targetIn := textinput.New()
 	targetIn.Placeholder = "/path/to/Rime"
 	targetIn.CharLimit = 512
 	targetIn.Width = 56
 
 	return Model{
-		store:       store,
-		cfg:         cfg,
-		runner:      runner,
-		targetDir:   targetDir,
-		state:       viewList,
-		backup:      false,
-		addInputs:   [3]textinput.Model{nameIn, urlIn, branchIn},
-		targetInput: targetIn,
-		spin:        sp,
+		store:          store,
+		cfg:            cfg,
+		runner:         runner,
+		targetDir:      targetDir,
+		state:          viewList,
+		backup:         false,
+		addInputs:      [3]textinput.Model{nameIn, urlIn, branchIn},
+		addModelInputs: [3]textinput.Model{modelNameIn, modelURLIn, modelFileIn},
+		targetInput:    targetIn,
+		spin:           sp,
 	}
 }
 
@@ -160,6 +206,10 @@ func (m Model) Init() tea.Cmd {
 
 func (m Model) repos() []config.Repo {
 	return config.AllRepos(m.cfg)
+}
+
+func (m Model) models() []config.LanguageModel {
+	return config.AllLanguageModels(m.cfg)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -174,6 +224,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.cancelFn != nil {
 				m.cancelFn()
 			}
+			m.clearCachedDownload()
 			return m, tea.Quit
 		}
 	case spinner.TickMsg:
@@ -192,6 +243,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateList(msg)
 	case viewAddRepo:
 		return m.updateAddRepo(msg)
+	case viewAddModel:
+		return m.updateAddModel(msg)
 	case viewEditTarget:
 		return m.updateEditTarget(msg)
 	case viewConfirm:
@@ -211,18 +264,41 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	repos := m.repos()
 	switch key.String() {
 	case "q":
 		return m, tea.Quit
+	case "tab":
+		if m.activeTab == tabSchemes {
+			m.activeTab = tabModels
+		} else {
+			m.activeTab = tabSchemes
+		}
+		m.errMsg = ""
+		m.statusMsg = ""
+	case "left", "h", "1":
+		m.activeTab = tabSchemes
+		m.errMsg = ""
+		m.statusMsg = ""
+	case "right", "l", "2":
+		m.activeTab = tabModels
+		m.errMsg = ""
+		m.statusMsg = ""
 	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
+		if m.activeTab == tabSchemes {
+			if m.cursor > 0 {
+				m.cursor--
+			}
+		} else if m.modelCursor > 0 {
+			m.modelCursor--
 		}
 		m.errMsg = ""
 	case "down", "j":
-		if m.cursor < len(repos)-1 {
-			m.cursor++
+		if m.activeTab == tabSchemes {
+			if m.cursor < len(m.repos())-1 {
+				m.cursor++
+			}
+		} else if m.modelCursor < len(m.models())-1 {
+			m.modelCursor++
 		}
 		m.errMsg = ""
 	case "b":
@@ -230,8 +306,13 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		m.statusMsg = ""
 	case "a":
-		m.resetAddForm()
-		m.state = viewAddRepo
+		if m.activeTab == tabSchemes {
+			m.resetAddForm()
+			m.state = viewAddRepo
+		} else {
+			m.resetAddModelForm()
+			m.state = viewAddModel
+		}
 		return m, textinput.Blink
 	case "t":
 		m.targetInput.SetValue(m.targetDir)
@@ -242,45 +323,96 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.state = viewEditTarget
 		return m, textinput.Blink
 	case "d":
-		if len(repos) == 0 {
-			return m, nil
+		if m.activeTab == tabSchemes {
+			return m.deleteSelectedRepo()
 		}
-		selected := repos[m.cursor]
-		if selected.Builtin {
-			m.errMsg = fmt.Sprintf("Cannot delete builtin repo %q.", selected.Name)
-			m.statusMsg = ""
-			return m, nil
-		}
-		nextCfg := cloneConfig(m.cfg)
-		if err := config.RemoveCustomRepo(&nextCfg, selected.Name); err != nil {
-			m.errMsg = err.Error()
-			return m, nil
-		}
-		if m.store != nil {
-			if err := m.store.Save(nextCfg); err != nil {
-				m.errMsg = fmt.Sprintf("Failed to save config: %v", err)
-				return m, nil
-			}
-		}
-		m.cfg = nextCfg
-		if m.cursor >= len(m.repos()) && m.cursor > 0 {
-			m.cursor--
-		}
-		m.errMsg = ""
-		m.statusMsg = fmt.Sprintf("Removed custom repo %q.", selected.Name)
+		return m.deleteSelectedModel()
 	case "enter":
-		if len(repos) == 0 {
-			return m, nil
-		}
 		if strings.TrimSpace(m.targetDir) == "" {
 			m.errMsg = "RIME data folder is not set. Press 't' to configure it."
 			return m, nil
 		}
-		m.activeRepo = repos[m.cursor]
+		if m.activeTab == tabSchemes {
+			repos := m.repos()
+			if len(repos) == 0 {
+				return m, nil
+			}
+			m.activeKind = deployKindRepo
+			m.activeRepo = repos[m.cursor]
+		} else {
+			models := m.models()
+			if len(models) == 0 {
+				return m, nil
+			}
+			m.activeKind = deployKindModel
+			m.activeModel = models[m.modelCursor]
+		}
 		m.errMsg = ""
 		m.statusMsg = ""
 		m.state = viewConfirm
 	}
+	return m, nil
+}
+
+func (m Model) deleteSelectedRepo() (tea.Model, tea.Cmd) {
+	repos := m.repos()
+	if len(repos) == 0 {
+		return m, nil
+	}
+	selected := repos[m.cursor]
+	if selected.Builtin {
+		m.errMsg = fmt.Sprintf("Cannot delete builtin repo %q.", selected.Name)
+		m.statusMsg = ""
+		return m, nil
+	}
+	nextCfg := cloneConfig(m.cfg)
+	if err := config.RemoveCustomRepo(&nextCfg, selected.Name); err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	if m.store != nil {
+		if err := m.store.Save(nextCfg); err != nil {
+			m.errMsg = fmt.Sprintf("Failed to save config: %v", err)
+			return m, nil
+		}
+	}
+	m.cfg = nextCfg
+	if m.cursor >= len(m.repos()) && m.cursor > 0 {
+		m.cursor--
+	}
+	m.errMsg = ""
+	m.statusMsg = fmt.Sprintf("Removed custom repo %q.", selected.Name)
+	return m, nil
+}
+
+func (m Model) deleteSelectedModel() (tea.Model, tea.Cmd) {
+	models := m.models()
+	if len(models) == 0 {
+		return m, nil
+	}
+	selected := models[m.modelCursor]
+	if selected.Builtin {
+		m.errMsg = fmt.Sprintf("Cannot delete builtin language model %q.", selected.Name)
+		m.statusMsg = ""
+		return m, nil
+	}
+	nextCfg := cloneConfig(m.cfg)
+	if err := config.RemoveCustomLanguageModel(&nextCfg, selected.Name); err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	if m.store != nil {
+		if err := m.store.Save(nextCfg); err != nil {
+			m.errMsg = fmt.Sprintf("Failed to save config: %v", err)
+			return m, nil
+		}
+	}
+	m.cfg = nextCfg
+	if m.modelCursor >= len(m.models()) && m.modelCursor > 0 {
+		m.modelCursor--
+	}
+	m.errMsg = ""
+	m.statusMsg = fmt.Sprintf("Removed custom language model %q.", selected.Name)
 	return m, nil
 }
 
@@ -356,6 +488,78 @@ func (m Model) submitAddRepo() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) resetAddModelForm() {
+	for i := range m.addModelInputs {
+		m.addModelInputs[i].SetValue("")
+		m.addModelInputs[i].Blur()
+	}
+	m.addModelFocus = 0
+	m.addModelInputs[0].Focus()
+	m.errMsg = ""
+	m.statusMsg = ""
+}
+
+func (m Model) updateAddModel(msg tea.Msg) (tea.Model, tea.Cmd) {
+	key, ok := msg.(tea.KeyMsg)
+	if ok {
+		switch key.String() {
+		case "esc":
+			m.errMsg = ""
+			m.state = viewList
+			return m, nil
+		case "tab", "down":
+			m.addModelInputs[m.addModelFocus].Blur()
+			m.addModelFocus = (m.addModelFocus + 1) % len(m.addModelInputs)
+			m.addModelInputs[m.addModelFocus].Focus()
+			return m, nil
+		case "shift+tab", "up":
+			m.addModelInputs[m.addModelFocus].Blur()
+			m.addModelFocus = (m.addModelFocus + len(m.addModelInputs) - 1) % len(m.addModelInputs)
+			m.addModelInputs[m.addModelFocus].Focus()
+			return m, nil
+		case "enter":
+			if m.addModelFocus < len(m.addModelInputs)-1 {
+				m.addModelInputs[m.addModelFocus].Blur()
+				m.addModelFocus++
+				m.addModelInputs[m.addModelFocus].Focus()
+				return m, nil
+			}
+			return m.submitAddModel()
+		case "ctrl+s":
+			return m.submitAddModel()
+		}
+	}
+
+	var cmd tea.Cmd
+	m.addModelInputs[m.addModelFocus], cmd = m.addModelInputs[m.addModelFocus].Update(msg)
+	return m, cmd
+}
+
+func (m Model) submitAddModel() (tea.Model, tea.Cmd) {
+	model := config.LanguageModel{
+		Name:        m.addModelInputs[0].Value(),
+		DownloadURL: m.addModelInputs[1].Value(),
+		Filename:    m.addModelInputs[2].Value(),
+	}
+	nextCfg := cloneConfig(m.cfg)
+	if err := config.AddCustomLanguageModel(&nextCfg, model); err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	if m.store != nil {
+		if err := m.store.Save(nextCfg); err != nil {
+			m.errMsg = fmt.Sprintf("Failed to save config: %v", err)
+			return m, nil
+		}
+	}
+	m.cfg = nextCfg
+	m.modelCursor = len(m.models()) - 1
+	m.errMsg = ""
+	m.statusMsg = fmt.Sprintf("Added custom language model %q.", strings.TrimSpace(model.Name))
+	m.state = viewList
+	return m, nil
+}
+
 func (m Model) updateEditTarget(msg tea.Msg) (tea.Model, tea.Cmd) {
 	key, ok := msg.(tea.KeyMsg)
 	if ok {
@@ -406,21 +610,52 @@ func (m Model) updateConfirm(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.backup = !m.backup
 		return m, nil
 	case "enter", "y":
+		m.clearCachedDownload()
 		return m.startDeploy()
 	}
 	return m, nil
+}
+
+func (m *Model) clearCachedDownload() {
+	if m.cachedDownload != nil {
+		if m.cachedDownload.Cleanup != nil {
+			m.cachedDownload.Cleanup()
+		}
+		m.cachedDownload = nil
+	}
 }
 
 func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan deployEventMsg, 16)
 
+	cached := m.cachedDownload
+	m.cachedDownload = nil
+
 	m.state = viewDeploying
-	m.phase = phaseDownloading
-	m.deployStage = fmt.Sprintf("Downloading %s...", m.activeRepo.Name)
+	itemName := m.activeRepo.Name
+	deployStageLabel := "Deploying scheme files..."
+	if m.activeKind == deployKindModel {
+		itemName = m.activeModel.Name
+		deployStageLabel = "Deploying language model..."
+	}
+	if cached != nil {
+		if m.backup {
+			m.phase = phaseBackingUp
+			m.deployStage = "Backing up RIME folder..."
+		} else {
+			m.phase = phaseDeploying
+			m.deployStage = deployStageLabel
+		}
+		m.dlBytes = cached.Bytes
+		m.dlTotal = cached.Bytes
+	} else {
+		m.phase = phaseDownloading
+		m.deployStage = fmt.Sprintf("Downloading %s...", itemName)
+		m.dlBytes = 0
+		m.dlTotal = 0
+	}
 	m.dlStart = time.Now()
-	m.dlBytes = 0
-	m.dlTotal = 0
 	m.currentFile = ""
 	m.filesDone = 0
 	m.filesTotal = 0
@@ -429,7 +664,9 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 	m.deployCh = ch
 	m.cancelFn = cancel
 
+	kind := m.activeKind
 	repo := m.activeRepo
+	model := m.activeModel
 	targetDir := m.targetDir
 	backup := m.backup
 	runner := m.runner
@@ -466,9 +703,9 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 			}
 		}
 
-		dlRes, err := runner.Download(ctx, repo, func(p downloader.Progress) {
+		onDownloadProgress := func(p downloader.Progress) {
 			phase := phaseDownloading
-			stage := fmt.Sprintf("Downloading %s...", repo.Name)
+			stage := fmt.Sprintf("Downloading %s...", itemName)
 			if p.Stage == downloader.StageExtracting {
 				phase = phaseExtracting
 				stage = "Extracting archive..."
@@ -479,16 +716,30 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 				downloaded: p.Downloaded,
 				total:      p.Total,
 			})
-		})
-		if err != nil {
-			sendFinal(deployEventMsg{err: err, done: true})
-			return
 		}
-		if dlRes.Cleanup != nil {
-			defer dlRes.Cleanup()
+
+		dlRes := cached
+		if dlRes == nil {
+			var err error
+			if kind == deployKindModel {
+				dlRes, err = runner.DownloadModel(ctx, model, onDownloadProgress)
+			} else {
+				dlRes, err = runner.Download(ctx, repo, onDownloadProgress)
+			}
+			if err != nil {
+				sendFinal(deployEventMsg{err: err, done: true})
+				return
+			}
+		}
+
+		cleanupDownload := func() {
+			if dlRes != nil && dlRes.Cleanup != nil {
+				dlRes.Cleanup()
+			}
 		}
 
 		if err := ctx.Err(); err != nil {
+			cleanupDownload()
 			sendFinal(deployEventMsg{err: err, done: true})
 			return
 		}
@@ -503,7 +754,7 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 		} else {
 			sendProgress(deployEventMsg{
 				phase:      phaseDeploying,
-				stage:      "Deploying scheme files...",
+				stage:      deployStageLabel,
 				downloaded: dlRes.Bytes,
 				total:      dlRes.Bytes,
 			})
@@ -516,7 +767,7 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 			OnProgress: func(p deployer.Progress) {
 				sendProgress(deployEventMsg{
 					phase:       phaseDeploying,
-					stage:       "Deploying scheme files...",
+					stage:       deployStageLabel,
 					currentFile: p.CurrentFile,
 					filesDone:   p.Done,
 					filesTotal:  p.Total,
@@ -524,10 +775,16 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 			},
 		})
 		if err != nil {
-			sendFinal(deployEventMsg{err: err, done: true})
+			if ctx.Err() != nil {
+				cleanupDownload()
+				sendFinal(deployEventMsg{err: err, done: true})
+				return
+			}
+			sendFinal(deployEventMsg{err: err, download: dlRes, done: true})
 			return
 		}
 
+		cleanupDownload()
 		sendFinal(deployEventMsg{
 			result: depRes,
 			done:   true,
@@ -574,6 +831,7 @@ func (m Model) handleDeployEvent(ev deployEventMsg) (tea.Model, tea.Cmd) {
 		m.deployCh = nil
 		m.lastResult = ev.result
 		m.lastErr = ev.err
+		m.cachedDownload = ev.download
 		m.state = viewResult
 		return m, nil
 	}
@@ -602,10 +860,16 @@ func (m Model) updateResult(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key.String() {
+	case "r":
+		if m.lastErr != nil {
+			return m.startDeploy()
+		}
 	case "enter", "esc":
+		m.clearCachedDownload()
 		m.state = viewList
 		return m, nil
 	case "q":
+		m.clearCachedDownload()
 		return m, tea.Quit
 	}
 	return m, nil
@@ -619,6 +883,9 @@ func (m *Model) resizeInputs() {
 	for i := range m.addInputs {
 		m.addInputs[i].Width = addWidth
 	}
+	for i := range m.addModelInputs {
+		m.addModelInputs[i].Width = addWidth
+	}
 	m.targetInput.Width = min(max(m.width-6, 1), 72)
 }
 
@@ -627,6 +894,10 @@ func cloneConfig(cfg config.Config) config.Config {
 	if len(cfg.CustomRepos) > 0 {
 		cloned.CustomRepos = make([]config.Repo, len(cfg.CustomRepos))
 		copy(cloned.CustomRepos, cfg.CustomRepos)
+	}
+	if len(cfg.CustomModels) > 0 {
+		cloned.CustomModels = make([]config.LanguageModel, len(cfg.CustomModels))
+		copy(cloned.CustomModels, cfg.CustomModels)
 	}
 	return cloned
 }

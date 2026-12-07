@@ -169,6 +169,148 @@ func TestExtractZipRejectsZipSlip(t *testing.T) {
 	}
 }
 
+func TestDownloadModelGramFile(t *testing.T) {
+	payload := []byte("fake-octagram-model-binary")
+	model := config.BuiltinLanguageModels()[0]
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() != model.DownloadURL {
+				t.Fatalf("unexpected download URL: %s", r.URL.String())
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(payload)),
+				Body:          io.NopCloser(bytes.NewReader(payload)),
+				Header:        http.Header{"Content-Type": []string{"application/octet-stream"}},
+			}, nil
+		}),
+	}
+
+	dl := &Downloader{Client: client}
+	var downloadCalls, extractCalls int
+	res, err := dl.DownloadModel(context.Background(), model, func(p Progress) {
+		switch p.Stage {
+		case StageDownloading:
+			downloadCalls++
+		case StageExtracting:
+			extractCalls++
+		}
+	})
+	if err != nil {
+		t.Fatalf("DownloadModel failed: %v", err)
+	}
+	defer res.Cleanup()
+
+	if downloadCalls == 0 {
+		t.Fatal("expected download progress callback to be invoked")
+	}
+	if extractCalls != 0 {
+		t.Fatalf("expected no extract calls for .gram file, got %d", extractCalls)
+	}
+	if res.Bytes != int64(len(payload)) {
+		t.Fatalf("Bytes = %d, want %d", res.Bytes, len(payload))
+	}
+
+	got, err := os.ReadFile(filepath.Join(res.Dir, "wanxiang-lts-zh-hans.gram"))
+	if err != nil {
+		t.Fatalf("read downloaded model: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded model = %q, want %q", got, payload)
+	}
+}
+
+func TestDownloadModelZipArchive(t *testing.T) {
+	zipData := makeTestZip(t, map[string]string{
+		"bundle/custom.gram": "zipped-model",
+	})
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(zipData)),
+				Body:          io.NopCloser(bytes.NewReader(zipData)),
+				Header:        http.Header{"Content-Type": []string{"application/zip"}},
+			}, nil
+		}),
+	}
+
+	dl := &Downloader{Client: client}
+	var extractCalls int
+	res, err := dl.DownloadModel(context.Background(), config.LanguageModel{
+		Name:        "zipped",
+		DownloadURL: "https://example.com/custom-model.zip",
+	}, func(p Progress) {
+		if p.Stage == StageExtracting {
+			extractCalls++
+		}
+	})
+	if err != nil {
+		t.Fatalf("DownloadModel zip failed: %v", err)
+	}
+	defer res.Cleanup()
+
+	if extractCalls == 0 {
+		t.Fatal("expected extract progress callback for .zip model")
+	}
+	got, err := os.ReadFile(filepath.Join(res.Dir, "custom.gram"))
+	if err != nil {
+		t.Fatalf("read extracted model: %v", err)
+	}
+	if string(got) != "zipped-model" {
+		t.Fatalf("extracted model = %q, want zipped-model", string(got))
+	}
+}
+
+func TestDownloadModelValidationErrors(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	dl := &Downloader{Client: client}
+
+	tests := []struct {
+		name  string
+		model config.LanguageModel
+	}{
+		{
+			name:  "empty url",
+			model: config.LanguageModel{Name: "empty"},
+		},
+		{
+			name:  "unsupported scheme",
+			model: config.LanguageModel{Name: "ftp", DownloadURL: "ftp://example.com/m.gram"},
+		},
+		{
+			name:  "missing host",
+			model: config.LanguageModel{Name: "nohost", DownloadURL: "https:///m.gram"},
+		},
+		{
+			name:  "invalid filename",
+			model: config.LanguageModel{Name: "evil", DownloadURL: "https://example.com/m.gram", Filename: "../m.gram"},
+		},
+		{
+			name:  "http 404",
+			model: config.LanguageModel{Name: "missing", DownloadURL: "https://example.com/missing.gram"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := dl.DownloadModel(context.Background(), tc.model, nil); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
 func makeTestZip(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
