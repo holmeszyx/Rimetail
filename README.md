@@ -62,3 +62,9 @@ Auto-detected defaults (editable via `t`):
 ## Configuration
 
 Settings and deployment history are stored in `<user-config-dir>/rimetail/config.json`.
+
+## Troubleshooting
+
+### Deploy failure on Windows
+
+If deployment fails on Windows, some files may be locked by the running RIME server process (e.g., `WeaselServer.exe`). Try stopping the RIME server process, retrying the deployment, and restarting the RIME server process afterward.
