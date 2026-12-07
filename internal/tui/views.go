@@ -7,7 +7,28 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"rimetail/internal/config"
+	"rimetail/internal/downloader"
 )
+
+type upgradeStatus int
+
+const (
+	upgradeUnknown upgradeStatus = iota
+	upgradeAvailable
+	upgradeUpToDate
+)
+
+func compareUpdateStatus(info *downloader.UpdateInfo, rec *config.DeploymentRecord) upgradeStatus {
+	if info == nil || info.UpdatedAt.IsZero() || rec == nil || rec.DeployedAt.IsZero() {
+		return upgradeUnknown
+	}
+	if info.UpdatedAt.After(rec.DeployedAt) {
+		return upgradeAvailable
+	}
+	return upgradeUpToDate
+}
 
 func (m Model) View() string {
 	var b strings.Builder
@@ -47,6 +68,60 @@ func (m Model) renderBox(s string) string {
 		return boxStyle.Width(inner).Render(s)
 	}
 	return boxStyle.Render(s)
+}
+
+type helpBinding struct {
+	key   string
+	label string
+}
+
+func (m Model) renderHelp(bindings ...helpBinding) string {
+	if len(bindings) == 0 {
+		return ""
+	}
+
+	rendered := make([]string, len(bindings))
+	widths := make([]int, len(bindings))
+	for i, b := range bindings {
+		item := helpKeyStyle.Render(b.key) + " " + helpLabelStyle.Render(b.label)
+		rendered[i] = item
+		widths[i] = lipgloss.Width(item)
+	}
+
+	sep := helpSepStyle.Render(" · ")
+	sepW := lipgloss.Width(sep)
+
+	if m.width <= 0 {
+		return helpStyle.Render(strings.Join(rendered, sep))
+	}
+
+	var lines []string
+	var cur strings.Builder
+	curW := 0
+
+	for i, item := range rendered {
+		w := widths[i]
+		if curW == 0 {
+			cur.WriteString(item)
+			curW = w
+			continue
+		}
+		if curW+sepW+w <= m.width {
+			cur.WriteString(sep)
+			cur.WriteString(item)
+			curW += sepW + w
+			continue
+		}
+		lines = append(lines, cur.String())
+		cur.Reset()
+		cur.WriteString(item)
+		curW = w
+	}
+	if curW > 0 {
+		lines = append(lines, cur.String())
+	}
+
+	return helpStyle.Width(m.width).Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) viewList() string {
@@ -99,11 +174,15 @@ func (m Model) viewList() string {
 				branch = fmt.Sprintf(" (%s)", repo.Branch)
 			}
 
+			check := m.updateChecks[repoCheckKey(repo)]
+			lastDeploy := config.LastRepoDeployment(m.cfg, repo, m.targetDir)
+			plainStatus, styledStatus := formatRowUpdateTag(check, lastDeploy)
+
 			if i == m.cursor {
-				plain := fmt.Sprintf("> %s %s %s%s", repo.Name, badgeText, repo.URL, branch)
+				plain := fmt.Sprintf("> %s %s %s%s%s", repo.Name, badgeText, repo.URL, branch, plainStatus)
 				b.WriteString(m.renderLine(selectedRowStyle, plain))
 			} else {
-				line := fmt.Sprintf("  %s %s %s%s", repo.Name, badge, urlStyle.Render(repo.URL), subtitleStyle.Render(branch))
+				line := fmt.Sprintf("  %s %s %s%s%s", repo.Name, badge, urlStyle.Render(repo.URL), subtitleStyle.Render(branch), styledStatus)
 				b.WriteString(m.renderLine(normalRowStyle, line))
 			}
 			b.WriteString("\n")
@@ -127,15 +206,25 @@ func (m Model) viewList() string {
 				fileTag = fmt.Sprintf(" (%s)", fn)
 			}
 
+			check := m.updateChecks[modelCheckKey(model)]
+			lastDeploy := config.LastModelDeployment(m.cfg, model, m.targetDir)
+			plainStatus, styledStatus := formatRowUpdateTag(check, lastDeploy)
+
 			if i == m.modelCursor {
-				plain := fmt.Sprintf("> %s %s %s%s", model.Name, badgeText, displayURL, fileTag)
+				plain := fmt.Sprintf("> %s %s %s%s%s", model.Name, badgeText, displayURL, fileTag, plainStatus)
 				b.WriteString(m.renderLine(selectedRowStyle, plain))
 			} else {
-				line := fmt.Sprintf("  %s %s %s%s", model.Name, badge, urlStyle.Render(displayURL), subtitleStyle.Render(fileTag))
+				line := fmt.Sprintf("  %s %s %s%s%s", model.Name, badge, urlStyle.Render(displayURL), subtitleStyle.Render(fileTag), styledStatus)
 				b.WriteString(m.renderLine(normalRowStyle, line))
 			}
 			b.WriteString("\n")
 		}
+	}
+
+	if details := m.renderSelectedDetails(); details != "" {
+		b.WriteString("\n")
+		b.WriteString(m.renderBox(details))
+		b.WriteString("\n")
 	}
 
 	if m.errMsg != "" {
@@ -148,9 +237,151 @@ func (m Model) viewList() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderLine(helpStyle, "↑/↓ navigate · ←/→/tab switch · enter deploy · b backup · a add · d delete · t RIME dir · q quit"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"↑/↓", "navigate"},
+		helpBinding{"←/→/tab", "switch"},
+		helpBinding{"enter", "deploy"},
+		helpBinding{"u/U", "check update"},
+		helpBinding{"b", "backup"},
+		helpBinding{"a", "add"},
+		helpBinding{"d/del", "delete/hide"},
+		helpBinding{"t", "RIME dir"},
+		helpBinding{"q", "quit"},
+	))
 	b.WriteString("\n")
 	return b.String()
+}
+
+func (m Model) renderSelectedDetails() string {
+	var (
+		lastDeploy *config.DeploymentRecord
+		check      updateCheckState
+		itemBranch string
+		isRepo     bool
+	)
+
+	if m.activeTab == tabSchemes {
+		repos := m.repos()
+		if len(repos) == 0 || m.cursor >= len(repos) {
+			return ""
+		}
+		repo := repos[m.cursor]
+		lastDeploy = config.LastRepoDeployment(m.cfg, repo, m.targetDir)
+		check = m.updateChecks[repoCheckKey(repo)]
+		itemBranch = strings.TrimSpace(repo.Branch)
+		isRepo = true
+	} else {
+		models := m.models()
+		if len(models) == 0 || m.modelCursor >= len(models) {
+			return ""
+		}
+		model := models[m.modelCursor]
+		lastDeploy = config.LastModelDeployment(m.cfg, model, m.targetDir)
+		check = m.updateChecks[modelCheckKey(model)]
+	}
+
+	lastDeployText := subtitleStyle.Render("never")
+	if lastDeploy != nil {
+		lastDeployText = valueStyle.Render(formatDeploymentSummary(lastDeploy, isRepo))
+	}
+
+	remoteText := subtitleStyle.Render("not checked (press 'u' to check)")
+	switch {
+	case check.checking:
+		remoteText = fmt.Sprintf("%s %s", m.spin.View(), subtitleStyle.Render("Checking..."))
+	case check.err != nil:
+		remoteText = errStyle.Render("check failed: " + check.err.Error())
+	case check.info != nil:
+		remoteText = formatRemoteUpdateValue(check.info, lastDeploy, itemBranch)
+	}
+
+	return fmt.Sprintf(
+		"%s %s\n%s %s",
+		labelStyle.Render("Last Deployed:"), lastDeployText,
+		labelStyle.Render("Remote Update:"), remoteText,
+	)
+}
+
+func formatRowUpdateTag(check updateCheckState, lastDeploy *config.DeploymentRecord) (plain string, styled string) {
+	switch {
+	case check.checking:
+		tag := "[checking...]"
+		return " " + tag, " " + subtitleStyle.Render(tag)
+	case check.err != nil:
+		tag := "[check failed]"
+		return " " + tag, " " + errStyle.Render(tag)
+	case check.info != nil:
+		switch compareUpdateStatus(check.info, lastDeploy) {
+		case upgradeAvailable:
+			tag := "[upgradable]"
+			return " " + tag, " " + warnStyle.Render(tag)
+		case upgradeUpToDate:
+			tag := "[up to date]"
+			return " " + tag, " " + okStyle.Render(tag)
+		default:
+			tag := fmt.Sprintf("[updated %s]", check.info.UpdatedAt.Local().Format("2006-01-02"))
+			return " " + tag, " " + subtitleStyle.Render(tag)
+		}
+	default:
+		return "", ""
+	}
+}
+
+func formatDeploymentSummary(rec *config.DeploymentRecord, isRepo bool) string {
+	if rec == nil || rec.DeployedAt.IsZero() {
+		return "never"
+	}
+	base := formatDateTime(rec.DeployedAt)
+	var meta []string
+	if isRepo && rec.Branch != "" {
+		meta = append(meta, rec.Branch)
+	}
+	if rec.FilesDeployed > 0 {
+		if rec.FilesDeployed == 1 {
+			meta = append(meta, "1 file")
+		} else {
+			meta = append(meta, fmt.Sprintf("%d files", rec.FilesDeployed))
+		}
+	}
+	if len(meta) > 0 {
+		return fmt.Sprintf("%s (%s)", base, strings.Join(meta, " · "))
+	}
+	return base
+}
+
+func formatRemoteUpdateValue(info *downloader.UpdateInfo, lastDeploy *config.DeploymentRecord, configuredBranch string) string {
+	if info == nil || info.UpdatedAt.IsZero() {
+		return subtitleStyle.Render("unknown")
+	}
+	text := formatDateTime(info.UpdatedAt)
+	var meta []string
+	if info.Branch != "" && info.Branch != configuredBranch {
+		meta = append(meta, info.Branch)
+	}
+	if info.CommitSHA != "" {
+		sha := info.CommitSHA
+		if len(sha) > 7 {
+			sha = sha[:7]
+		}
+		meta = append(meta, sha)
+	}
+	if len(meta) > 0 {
+		text = fmt.Sprintf("%s (%s)", text, strings.Join(meta, " · "))
+	}
+
+	rendered := valueStyle.Render(text)
+	switch compareUpdateStatus(info, lastDeploy) {
+	case upgradeAvailable:
+		return rendered + " · " + warnStyle.Render("Upgradable")
+	case upgradeUpToDate:
+		return rendered + " · " + okStyle.Render("Up to date")
+	default:
+		return rendered
+	}
+}
+
+func formatDateTime(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04")
 }
 
 func (m Model) viewAddRepo() string {
@@ -174,7 +405,12 @@ func (m Model) viewAddRepo() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderLine(helpStyle, "tab/↑/↓ switch field · enter next/save · ctrl+s save · esc cancel"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"tab/↑/↓", "switch field"},
+		helpBinding{"enter", "next/save"},
+		helpBinding{"ctrl+s", "save"},
+		helpBinding{"esc", "cancel"},
+	))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -200,7 +436,12 @@ func (m Model) viewAddModel() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderLine(helpStyle, "tab/↑/↓ switch field · enter next/save · ctrl+s save · esc cancel"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"tab/↑/↓", "switch field"},
+		helpBinding{"enter", "next/save"},
+		helpBinding{"ctrl+s", "save"},
+		helpBinding{"esc", "cancel"},
+	))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -219,7 +460,10 @@ func (m Model) viewEditTarget() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderLine(helpStyle, "enter save · esc cancel"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"enter", "save"},
+		helpBinding{"esc", "cancel"},
+	))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -242,12 +486,24 @@ func (m Model) viewConfirm() string {
 		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Download URL: "), urlStyle.Render(m.activeModel.DownloadURL)))
 		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Target File:  "), valueStyle.Render(filepath.Join(m.targetDir, filename))))
 		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup:       "), backupText))
+		if lastDeploy := config.LastModelDeployment(m.cfg, m.activeModel, m.targetDir); lastDeploy != nil {
+			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Last Deployed:"), valueStyle.Render(formatDeploymentSummary(lastDeploy, false))))
+			if check := m.updateChecks[modelCheckKey(m.activeModel)]; check.info != nil {
+				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Remote Update:"), formatRemoteUpdateValue(check.info, lastDeploy, "")))
+			}
+		} else if check := m.updateChecks[modelCheckKey(m.activeModel)]; check.info != nil {
+			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Remote Update:"), formatRemoteUpdateValue(check.info, nil, "")))
+		}
 
 		b.WriteString(m.renderBox(strings.Join(lines, "\n")))
 		b.WriteString("\n")
 		b.WriteString(m.renderLine(subtitleStyle, "Existing file with the same name will be replaced. Protected user RIME files will NOT be modified."))
 		b.WriteString("\n")
-		b.WriteString(m.renderLine(helpStyle, "enter/y confirm & deploy · b toggle backup · esc/n back"))
+		b.WriteString(m.renderHelp(
+			helpBinding{"enter/y", "confirm & deploy"},
+			helpBinding{"b", "toggle backup"},
+			helpBinding{"esc/n", "back"},
+		))
 		b.WriteString("\n")
 		return b.String()
 	}
@@ -257,19 +513,29 @@ func (m Model) viewConfirm() string {
 		branch = "auto (main / master)"
 	}
 
-	summary := fmt.Sprintf(
-		"%s %s\n%s %s\n%s %s\n%s %s\n%s %s",
-		labelStyle.Render("Repository:   "), valueStyle.Render(m.activeRepo.Name),
-		labelStyle.Render("URL:          "), urlStyle.Render(m.activeRepo.URL),
-		labelStyle.Render("Branch:       "), valueStyle.Render(branch),
-		labelStyle.Render("Target Dir:   "), valueStyle.Render(m.targetDir),
-		labelStyle.Render("Backup:       "), backupText,
-	)
-	b.WriteString(m.renderBox(summary))
+	lines := []string{
+		fmt.Sprintf("%s %s", labelStyle.Render("Repository:   "), valueStyle.Render(m.activeRepo.Name)),
+		fmt.Sprintf("%s %s", labelStyle.Render("URL:          "), urlStyle.Render(m.activeRepo.URL)),
+		fmt.Sprintf("%s %s", labelStyle.Render("Branch:       "), valueStyle.Render(branch)),
+		fmt.Sprintf("%s %s", labelStyle.Render("Target Dir:   "), valueStyle.Render(m.targetDir)),
+		fmt.Sprintf("%s %s", labelStyle.Render("Backup:       "), backupText),
+	}
+	lastDeploy := config.LastRepoDeployment(m.cfg, m.activeRepo, m.targetDir)
+	if lastDeploy != nil {
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Last Deployed:"), valueStyle.Render(formatDeploymentSummary(lastDeploy, true))))
+	}
+	if check := m.updateChecks[repoCheckKey(m.activeRepo)]; check.info != nil {
+		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Remote Update:"), formatRemoteUpdateValue(check.info, lastDeploy, strings.TrimSpace(m.activeRepo.Branch))))
+	}
+	b.WriteString(m.renderBox(strings.Join(lines, "\n")))
 	b.WriteString("\n")
 	b.WriteString(m.renderLine(subtitleStyle, "Protected user files (*.custom.yaml, user.yaml, installation.yaml, *.userdb, sync/, build/) will NOT be replaced."))
 	b.WriteString("\n")
-	b.WriteString(m.renderLine(helpStyle, "enter/y confirm & deploy · b toggle backup · esc/n back"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"enter/y", "confirm & deploy"},
+		helpBinding{"b", "toggle backup"},
+		helpBinding{"esc/n", "back"},
+	))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -329,7 +595,9 @@ func (m Model) viewDeploying() string {
 		}
 	}
 
-	b.WriteString(m.renderLine(helpStyle, "esc cancel"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"esc", "cancel"},
+	))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -443,9 +711,17 @@ func (m Model) viewResult() string {
 		if m.cachedDownload != nil {
 			b.WriteString(m.renderLine(subtitleStyle, "Downloaded artifacts are cached locally — press 'r' to retry deploy without redownloading."))
 			b.WriteString("\n")
-			b.WriteString(m.renderLine(helpStyle, "r retry deploy · enter/esc back · q quit"))
+			b.WriteString(m.renderHelp(
+				helpBinding{"r", "retry deploy"},
+				helpBinding{"enter/esc", "back"},
+				helpBinding{"q", "quit"},
+			))
 		} else {
-			b.WriteString(m.renderLine(helpStyle, "r retry · enter/esc back · q quit"))
+			b.WriteString(m.renderHelp(
+				helpBinding{"r", "retry"},
+				helpBinding{"enter/esc", "back"},
+				helpBinding{"q", "quit"},
+			))
 		}
 		b.WriteString("\n")
 		return b.String()
@@ -469,6 +745,9 @@ func (m Model) viewResult() string {
 				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), subtitleStyle.Render("none")))
 			}
 		}
+		if !m.lastDeployedAt.IsZero() {
+			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Deployed At:     "), valueStyle.Render(formatDateTime(m.lastDeployedAt))))
+		}
 	} else {
 		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Repository:      "), valueStyle.Render(m.activeRepo.Name)))
 		lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Target Dir:      "), valueStyle.Render(m.targetDir)))
@@ -482,9 +761,17 @@ func (m Model) viewResult() string {
 				lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Backup Created:  "), subtitleStyle.Render("none")))
 			}
 		}
+		if !m.lastDeployedAt.IsZero() {
+			lines = append(lines, fmt.Sprintf("%s %s", labelStyle.Render("Deployed At:     "), valueStyle.Render(formatDateTime(m.lastDeployedAt))))
+		}
 	}
 	b.WriteString(m.renderBox(strings.Join(lines, "\n")))
 	b.WriteString("\n")
+
+	if m.saveRecordWarn != "" {
+		b.WriteString(m.renderLine(warnStyle, "Warning: "+m.saveRecordWarn))
+		b.WriteString("\n")
+	}
 
 	if m.lastResult != nil && len(m.lastResult.SkippedProtected) > 0 {
 		skipped := m.lastResult.SkippedProtected
@@ -508,7 +795,10 @@ func (m Model) viewResult() string {
 	}
 	b.WriteString(m.renderLine(warnStyle, nextStep))
 	b.WriteString("\n")
-	b.WriteString(m.renderLine(helpStyle, "enter/esc back to list · q quit"))
+	b.WriteString(m.renderHelp(
+		helpBinding{"enter/esc", "back to list"},
+		helpBinding{"q", "quit"},
+	))
 	b.WriteString("\n")
 	return b.String()
 }

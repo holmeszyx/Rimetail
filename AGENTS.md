@@ -22,6 +22,6 @@ Go + Bubble Tea TUI tool that downloads RIME input schemes from scheme repositor
 
 - Never replace user custom RIME files (`*.custom.yaml`, `*.custom.yml`, `user.yaml`, `installation.yaml`, `custom_phrase.txt`, `*.userdb/`, `sync/`, `build/`, `trash/`).
 - Backup before deploy is optional and **off by default**.
-- Builtin repo (`https://github.com/Mintimate/oh-my-rime`) is always present and cannot be deleted.
+- Builtin repos/models (e.g. `https://github.com/Mintimate/oh-my-rime`) can be hidden via delete; if all items in a category are deleted/hidden, all builtins in that category reappear.
 - Prefer the Go standard library outside the Charm TUI stack; write table-driven unit tests that run offline without opening sockets.
 - Keep all TUI views wrapped to `tea.WindowSizeMsg` width (verified by `TestViewsWrapToTerminalWidth`).

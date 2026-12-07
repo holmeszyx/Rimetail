@@ -54,8 +54,17 @@ var (
 		Foreground(lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#86EFAC"})
 
 	helpStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}).
 			MarginTop(1)
+
+	helpKeyStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"})
+
+	helpLabelStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"})
+
+	helpSepStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.AdaptiveColor{Light: "#CBD5E1", Dark: "#475569"})
 
 	progressFillStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"})

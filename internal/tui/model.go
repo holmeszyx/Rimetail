@@ -45,6 +45,8 @@ const (
 type Runner interface {
 	Download(ctx context.Context, repo config.Repo, onProgress downloader.ProgressFunc) (*downloader.Result, error)
 	DownloadModel(ctx context.Context, model config.LanguageModel, onProgress downloader.ProgressFunc) (*downloader.Result, error)
+	CheckRepoUpdate(ctx context.Context, repo config.Repo) (*downloader.UpdateInfo, error)
+	CheckModelUpdate(ctx context.Context, model config.LanguageModel) (*downloader.UpdateInfo, error)
 	Deploy(opts deployer.Options) (*deployer.Result, error)
 }
 
@@ -64,6 +66,14 @@ func (r *DefaultRunner) DownloadModel(ctx context.Context, model config.Language
 	return r.Downloader.DownloadModel(ctx, model, onProgress)
 }
 
+func (r *DefaultRunner) CheckRepoUpdate(ctx context.Context, repo config.Repo) (*downloader.UpdateInfo, error) {
+	return r.Downloader.CheckRepoUpdate(ctx, repo)
+}
+
+func (r *DefaultRunner) CheckModelUpdate(ctx context.Context, model config.LanguageModel) (*downloader.UpdateInfo, error) {
+	return r.Downloader.CheckModelUpdate(ctx, model)
+}
+
 func (r *DefaultRunner) Deploy(opts deployer.Options) (*deployer.Result, error) {
 	return deployer.Deploy(opts)
 }
@@ -77,6 +87,21 @@ const (
 	phaseDeploying
 )
 
+const updateCheckTimeout = 20 * time.Second
+
+type updateCheckState struct {
+	checking bool
+	info     *downloader.UpdateInfo
+	err      error
+}
+
+type updateCheckMsg struct {
+	key  string
+	name string
+	info *downloader.UpdateInfo
+	err  error
+}
+
 type deployEventMsg struct {
 	phase       deployPhase
 	stage       string
@@ -87,6 +112,8 @@ type deployEventMsg struct {
 	filesTotal  int
 	result      *deployer.Result
 	download    *downloader.Result
+	archiveURL  string
+	branch      string
 	err         error
 	done        bool
 }
@@ -96,6 +123,7 @@ type Model struct {
 	cfg       config.Config
 	runner    Runner
 	targetDir string
+	now       func() time.Time
 
 	width  int
 	height int
@@ -136,7 +164,12 @@ type Model struct {
 	// Result state.
 	lastResult     *deployer.Result
 	lastErr        error
+	lastDeployedAt time.Time
+	saveRecordWarn string
 	cachedDownload *downloader.Result
+
+	// Manual update check state keyed by item key.
+	updateChecks map[string]updateCheckState
 
 	// Transient feedback on list/form screens.
 	statusMsg string
@@ -191,12 +224,14 @@ func NewModel(store *config.Store, cfg config.Config, targetDir string, runner R
 		cfg:            cfg,
 		runner:         runner,
 		targetDir:      targetDir,
+		now:            time.Now,
 		state:          viewList,
 		backup:         false,
 		addInputs:      [3]textinput.Model{nameIn, urlIn, branchIn},
 		addModelInputs: [3]textinput.Model{modelNameIn, modelURLIn, modelFileIn},
 		targetInput:    targetIn,
 		spin:           sp,
+		updateChecks:   make(map[string]updateCheckState),
 	}
 }
 
@@ -228,7 +263,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 	case spinner.TickMsg:
-		if m.state == viewDeploying {
+		if m.state == viewDeploying || (m.state == viewList && m.hasCheckingUpdates()) {
 			var cmd tea.Cmd
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
@@ -236,6 +271,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case deployEventMsg:
 		return m.handleDeployEvent(msg)
+	case updateCheckMsg:
+		return m.handleUpdateCheck(msg)
 	}
 
 	switch m.state {
@@ -301,6 +338,10 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.modelCursor++
 		}
 		m.errMsg = ""
+	case "u":
+		return m.startCheckSelected()
+	case "U":
+		return m.startCheckAll()
 	case "b":
 		m.backup = !m.backup
 		m.errMsg = ""
@@ -322,7 +363,7 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusMsg = ""
 		m.state = viewEditTarget
 		return m, textinput.Blink
-	case "d":
+	case "d", "delete":
 		if m.activeTab == tabSchemes {
 			return m.deleteSelectedRepo()
 		}
@@ -360,14 +401,11 @@ func (m Model) deleteSelectedRepo() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	selected := repos[m.cursor]
-	if selected.Builtin {
-		m.errMsg = fmt.Sprintf("Cannot delete builtin repo %q.", selected.Name)
-		m.statusMsg = ""
-		return m, nil
-	}
 	nextCfg := cloneConfig(m.cfg)
-	if err := config.RemoveCustomRepo(&nextCfg, selected.Name); err != nil {
+	res, err := config.RemoveRepo(&nextCfg, selected.Name)
+	if err != nil {
 		m.errMsg = err.Error()
+		m.statusMsg = ""
 		return m, nil
 	}
 	if m.store != nil {
@@ -377,11 +415,20 @@ func (m Model) deleteSelectedRepo() (tea.Model, tea.Cmd) {
 		}
 	}
 	m.cfg = nextCfg
-	if m.cursor >= len(m.repos()) && m.cursor > 0 {
-		m.cursor--
+	if n := len(m.repos()); m.cursor >= n {
+		m.cursor = max(n-1, 0)
 	}
 	m.errMsg = ""
-	m.statusMsg = fmt.Sprintf("Removed custom repo %q.", selected.Name)
+	switch {
+	case res.HiddenBuiltin && res.RestoredBuiltins:
+		m.statusMsg = "All repos in this category were hidden; restored builtin repos."
+	case res.HiddenBuiltin:
+		m.statusMsg = fmt.Sprintf("Hidden builtin repo %q.", selected.Name)
+	case res.RestoredBuiltins:
+		m.statusMsg = fmt.Sprintf("Removed custom repo %q. Restored builtin repos.", selected.Name)
+	default:
+		m.statusMsg = fmt.Sprintf("Removed custom repo %q.", selected.Name)
+	}
 	return m, nil
 }
 
@@ -391,14 +438,11 @@ func (m Model) deleteSelectedModel() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	selected := models[m.modelCursor]
-	if selected.Builtin {
-		m.errMsg = fmt.Sprintf("Cannot delete builtin language model %q.", selected.Name)
-		m.statusMsg = ""
-		return m, nil
-	}
 	nextCfg := cloneConfig(m.cfg)
-	if err := config.RemoveCustomLanguageModel(&nextCfg, selected.Name); err != nil {
+	res, err := config.RemoveLanguageModel(&nextCfg, selected.Name)
+	if err != nil {
 		m.errMsg = err.Error()
+		m.statusMsg = ""
 		return m, nil
 	}
 	if m.store != nil {
@@ -408,11 +452,20 @@ func (m Model) deleteSelectedModel() (tea.Model, tea.Cmd) {
 		}
 	}
 	m.cfg = nextCfg
-	if m.modelCursor >= len(m.models()) && m.modelCursor > 0 {
-		m.modelCursor--
+	if n := len(m.models()); m.modelCursor >= n {
+		m.modelCursor = max(n-1, 0)
 	}
 	m.errMsg = ""
-	m.statusMsg = fmt.Sprintf("Removed custom language model %q.", selected.Name)
+	switch {
+	case res.HiddenBuiltin && res.RestoredBuiltins:
+		m.statusMsg = "All language models in this category were hidden; restored builtin language models."
+	case res.HiddenBuiltin:
+		m.statusMsg = fmt.Sprintf("Hidden builtin language model %q.", selected.Name)
+	case res.RestoredBuiltins:
+		m.statusMsg = fmt.Sprintf("Removed custom language model %q. Restored builtin language models.", selected.Name)
+	default:
+		m.statusMsg = fmt.Sprintf("Removed custom language model %q.", selected.Name)
+	}
 	return m, nil
 }
 
@@ -661,6 +714,8 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 	m.filesTotal = 0
 	m.lastResult = nil
 	m.lastErr = nil
+	m.lastDeployedAt = time.Time{}
+	m.saveRecordWarn = ""
 	m.deployCh = ch
 	m.cancelFn = cancel
 
@@ -784,10 +839,14 @@ func (m Model) startDeploy() (tea.Model, tea.Cmd) {
 			return
 		}
 
+		archiveURL := dlRes.ArchiveURL
+		branch := dlRes.Branch
 		cleanupDownload()
 		sendFinal(deployEventMsg{
-			result: depRes,
-			done:   true,
+			result:     depRes,
+			archiveURL: archiveURL,
+			branch:     branch,
+			done:       true,
 		})
 	}()
 
@@ -832,6 +891,9 @@ func (m Model) handleDeployEvent(ev deployEventMsg) (tea.Model, tea.Cmd) {
 		m.lastResult = ev.result
 		m.lastErr = ev.err
 		m.cachedDownload = ev.download
+		if ev.err == nil {
+			m.recordDeployment(ev)
+		}
 		m.state = viewResult
 		return m, nil
 	}
@@ -899,7 +961,226 @@ func cloneConfig(cfg config.Config) config.Config {
 		cloned.CustomModels = make([]config.LanguageModel, len(cfg.CustomModels))
 		copy(cloned.CustomModels, cfg.CustomModels)
 	}
+	if len(cfg.HiddenBuiltinRepos) > 0 {
+		cloned.HiddenBuiltinRepos = make([]string, len(cfg.HiddenBuiltinRepos))
+		copy(cloned.HiddenBuiltinRepos, cfg.HiddenBuiltinRepos)
+	}
+	if len(cfg.HiddenBuiltinModels) > 0 {
+		cloned.HiddenBuiltinModels = make([]string, len(cfg.HiddenBuiltinModels))
+		copy(cloned.HiddenBuiltinModels, cfg.HiddenBuiltinModels)
+	}
+	if len(cfg.Deployments) > 0 {
+		cloned.Deployments = make([]config.DeploymentRecord, len(cfg.Deployments))
+		copy(cloned.Deployments, cfg.Deployments)
+	}
 	return cloned
+}
+
+func (m Model) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+func (m Model) hasCheckingUpdates() bool {
+	for _, st := range m.updateChecks {
+		if st.checking {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) ensureUpdateChecks() {
+	if m.updateChecks == nil {
+		m.updateChecks = make(map[string]updateCheckState)
+	}
+}
+
+func (m Model) startCheckSelected() (tea.Model, tea.Cmd) {
+	m.ensureUpdateChecks()
+	m.errMsg = ""
+	m.statusMsg = ""
+
+	alreadySpinning := m.hasCheckingUpdates()
+	if m.activeTab == tabSchemes {
+		repos := m.repos()
+		if len(repos) == 0 || m.cursor >= len(repos) {
+			return m, nil
+		}
+		repo := repos[m.cursor]
+		key := repoCheckKey(repo)
+		if m.updateChecks[key].checking {
+			return m, nil
+		}
+		m.updateChecks[key] = updateCheckState{checking: true}
+		cmd := checkRepoUpdateCmd(m.runner, key, repo)
+		if !alreadySpinning {
+			return m, tea.Batch(m.spin.Tick, cmd)
+		}
+		return m, cmd
+	}
+
+	models := m.models()
+	if len(models) == 0 || m.modelCursor >= len(models) {
+		return m, nil
+	}
+	model := models[m.modelCursor]
+	key := modelCheckKey(model)
+	if m.updateChecks[key].checking {
+		return m, nil
+	}
+	m.updateChecks[key] = updateCheckState{checking: true}
+	cmd := checkModelUpdateCmd(m.runner, key, model)
+	if !alreadySpinning {
+		return m, tea.Batch(m.spin.Tick, cmd)
+	}
+	return m, cmd
+}
+
+func (m Model) startCheckAll() (tea.Model, tea.Cmd) {
+	m.ensureUpdateChecks()
+	m.errMsg = ""
+	m.statusMsg = ""
+
+	alreadySpinning := m.hasCheckingUpdates()
+	var cmds []tea.Cmd
+
+	if m.activeTab == tabSchemes {
+		for _, repo := range m.repos() {
+			key := repoCheckKey(repo)
+			if m.updateChecks[key].checking {
+				continue
+			}
+			m.updateChecks[key] = updateCheckState{checking: true}
+			cmds = append(cmds, checkRepoUpdateCmd(m.runner, key, repo))
+		}
+	} else {
+		for _, model := range m.models() {
+			key := modelCheckKey(model)
+			if m.updateChecks[key].checking {
+				continue
+			}
+			m.updateChecks[key] = updateCheckState{checking: true}
+			cmds = append(cmds, checkModelUpdateCmd(m.runner, key, model))
+		}
+	}
+
+	if len(cmds) == 0 {
+		return m, nil
+	}
+	if !alreadySpinning {
+		cmds = append(cmds, m.spin.Tick)
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) handleUpdateCheck(msg updateCheckMsg) (tea.Model, tea.Cmd) {
+	m.ensureUpdateChecks()
+	m.updateChecks[msg.key] = updateCheckState{
+		checking: false,
+		info:     msg.info,
+		err:      msg.err,
+	}
+	if !m.hasCheckingUpdates() {
+		if msg.err != nil {
+			m.statusMsg = ""
+		} else {
+			m.statusMsg = fmt.Sprintf("Checked update for %q.", msg.name)
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) recordDeployment(ev deployEventMsg) {
+	deployedAt := m.nowTime()
+	m.lastDeployedAt = deployedAt
+
+	var filesDeployed int
+	var backupDir string
+	if ev.result != nil {
+		filesDeployed = ev.result.DeployedFiles
+		backupDir = ev.result.BackupDir
+	}
+
+	var rec config.DeploymentRecord
+	if m.activeKind == deployKindModel {
+		rec = config.DeploymentRecord{
+			Kind:          config.DeployKindModel,
+			Name:          m.activeModel.Name,
+			URL:           m.activeModel.DownloadURL,
+			TargetDir:     m.targetDir,
+			ArchiveURL:    ev.archiveURL,
+			DeployedAt:    deployedAt,
+			FilesDeployed: filesDeployed,
+			BackupDir:     backupDir,
+		}
+	} else {
+		branch := strings.TrimSpace(ev.branch)
+		if branch == "" {
+			branch = strings.TrimSpace(m.activeRepo.Branch)
+		}
+		rec = config.DeploymentRecord{
+			Kind:          config.DeployKindRepo,
+			Name:          m.activeRepo.Name,
+			URL:           m.activeRepo.URL,
+			Branch:        branch,
+			TargetDir:     m.targetDir,
+			ArchiveURL:    ev.archiveURL,
+			DeployedAt:    deployedAt,
+			FilesDeployed: filesDeployed,
+			BackupDir:     backupDir,
+		}
+	}
+
+	nextCfg := cloneConfig(m.cfg)
+	config.RecordDeployment(&nextCfg, rec)
+	m.cfg = nextCfg
+	if m.store != nil {
+		if err := m.store.Save(nextCfg); err != nil {
+			m.saveRecordWarn = fmt.Sprintf("Deployment succeeded, but failed to save deployment record: %v", err)
+		}
+	}
+}
+
+func checkRepoUpdateCmd(runner Runner, key string, repo config.Repo) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), updateCheckTimeout)
+		defer cancel()
+		info, err := runner.CheckRepoUpdate(ctx, repo)
+		return updateCheckMsg{
+			key:  key,
+			name: repo.Name,
+			info: info,
+			err:  err,
+		}
+	}
+}
+
+func checkModelUpdateCmd(runner Runner, key string, model config.LanguageModel) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), updateCheckTimeout)
+		defer cancel()
+		info, err := runner.CheckModelUpdate(ctx, model)
+		return updateCheckMsg{
+			key:  key,
+			name: model.Name,
+			info: info,
+			err:  err,
+		}
+	}
+}
+
+func repoCheckKey(repo config.Repo) string {
+	urlNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(repo.URL), "/"), ".git"))
+	branchNorm := strings.TrimSpace(repo.Branch)
+	return "repo:" + urlNorm + "#" + branchNorm
+}
+
+func modelCheckKey(model config.LanguageModel) string {
+	urlNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(model.DownloadURL), "/"))
+	return "model:" + urlNorm
 }
 
 func targetDirExists(dir string) bool {

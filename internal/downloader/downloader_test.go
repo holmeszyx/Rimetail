@@ -143,6 +143,9 @@ func TestDownloadAndExtractWithFallback(t *testing.T) {
 	if extractCalls == 0 {
 		t.Fatal("expected extract progress callback to be invoked")
 	}
+	if res.Branch != "master" {
+		t.Fatalf("res.Branch = %q, want master", res.Branch)
+	}
 
 	gotDefault, err := os.ReadFile(filepath.Join(res.Dir, "default.yaml"))
 	if err != nil {

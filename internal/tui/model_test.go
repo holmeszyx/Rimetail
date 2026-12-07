@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -24,8 +25,12 @@ type stubRunner struct {
 	downloadModelCalls int
 	deployCalls        int
 	cleanupCalls       int
+	checkRepoCalls     int
+	checkModelCalls    int
 	downloadErrs       []error
 	deployErrs         []error
+	repoUpdateFn       func(config.Repo) (*downloader.UpdateInfo, error)
+	modelUpdateFn      func(config.LanguageModel) (*downloader.UpdateInfo, error)
 }
 
 func (s *stubRunner) Download(_ context.Context, repo config.Repo, onProgress downloader.ProgressFunc) (*downloader.Result, error) {
@@ -49,9 +54,14 @@ func (s *stubRunner) Download(_ context.Context, repo config.Repo, onProgress do
 			Total:      1024,
 		})
 	}
+	branch := repo.Branch
+	if branch == "" {
+		branch = "main"
+	}
 	return &downloader.Result{
 		Dir:        s.dlDir,
-		ArchiveURL: repo.URL + "/archive/refs/heads/main.zip",
+		ArchiveURL: repo.URL + "/archive/refs/heads/" + branch + ".zip",
+		Branch:     branch,
 		Bytes:      1024,
 		Cleanup: func() {
 			s.cleanupCalls++
@@ -83,6 +93,28 @@ func (s *stubRunner) DownloadModel(_ context.Context, model config.LanguageModel
 		Cleanup: func() {
 			s.cleanupCalls++
 		},
+	}, nil
+}
+
+func (s *stubRunner) CheckRepoUpdate(_ context.Context, repo config.Repo) (*downloader.UpdateInfo, error) {
+	s.checkRepoCalls++
+	if s.repoUpdateFn != nil {
+		return s.repoUpdateFn(repo)
+	}
+	return &downloader.UpdateInfo{
+		UpdatedAt: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC),
+		Branch:    repo.Branch,
+		CommitSHA: "abcdef1234567",
+	}, nil
+}
+
+func (s *stubRunner) CheckModelUpdate(_ context.Context, model config.LanguageModel) (*downloader.UpdateInfo, error) {
+	s.checkModelCalls++
+	if s.modelUpdateFn != nil {
+		return s.modelUpdateFn(model)
+	}
+	return &downloader.UpdateInfo{
+		UpdatedAt: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC),
 	}, nil
 }
 
@@ -136,11 +168,17 @@ func TestModelAddAndDeleteCustomRepo(t *testing.T) {
 	store := config.NewStore(filepath.Join(t.TempDir(), "config.json"))
 	m := NewModel(store, config.Config{}, t.TempDir(), &stubRunner{})
 
-	// Builtin oh-my-rime cannot be deleted.
+	// Hiding the only repo (builtin oh-my-rime) restores all builtin repos.
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m = next.(Model)
-	if !strings.Contains(m.errMsg, "builtin") {
-		t.Fatalf("expected builtin deletion error, got %q", m.errMsg)
+	if m.errMsg != "" {
+		t.Fatalf("unexpected error hiding sole builtin repo: %q", m.errMsg)
+	}
+	if len(m.repos()) != 1 || m.repos()[0].Name != "oh-my-rime" {
+		t.Fatalf("expected builtin repo to reappear when category becomes empty, got %+v", m.repos())
+	}
+	if !strings.Contains(m.statusMsg, "restored") {
+		t.Fatalf("expected restore status message, got %q", m.statusMsg)
 	}
 
 	// Open add repo form.
@@ -163,11 +201,34 @@ func TestModelAddAndDeleteCustomRepo(t *testing.T) {
 		t.Fatalf("expected 2 repos after add, got %d", len(m.repos()))
 	}
 
-	// Cursor moved to newly added custom repo; pressing 'd' deletes it.
+	// Move cursor back to builtin oh-my-rime and hide it with the Delete key.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDelete})
+	m = next.(Model)
+	if len(m.repos()) != 1 || m.repos()[0].Name != "rime-ice" {
+		t.Fatalf("expected builtin repo to be hidden leaving only rime-ice, got %+v", m.repos())
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load failed: %v", err)
+	}
+	if len(loaded.HiddenBuiltinRepos) != 1 || loaded.HiddenBuiltinRepos[0] != "oh-my-rime" {
+		t.Fatalf("expected persisted HiddenBuiltinRepos=[oh-my-rime], got %v", loaded.HiddenBuiltinRepos)
+	}
+
+	// Deleting the last remaining repo in this category restores builtin repos.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m = next.(Model)
-	if len(m.repos()) != 1 {
-		t.Fatalf("expected 1 repo after deleting custom repo, got %d", len(m.repos()))
+	if len(m.repos()) != 1 || !m.repos()[0].Builtin || m.repos()[0].Name != "oh-my-rime" {
+		t.Fatalf("expected builtin repo to reappear after deleting last repo, got %+v", m.repos())
+	}
+	loaded, err = store.Load()
+	if err != nil {
+		t.Fatalf("store.Load failed: %v", err)
+	}
+	if len(loaded.HiddenBuiltinRepos) != 0 {
+		t.Fatalf("expected HiddenBuiltinRepos cleared after restore, got %v", loaded.HiddenBuiltinRepos)
 	}
 }
 
@@ -237,11 +298,14 @@ func TestModelManageAndDeployLanguageModels(t *testing.T) {
 		t.Fatalf("expected tabModels after Tab, got %v", m.activeTab)
 	}
 
-	// Builtin wanxiang-lts-zh-hans cannot be deleted.
+	// Hiding the only builtin language model restores all builtin language models.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m = next.(Model)
-	if !strings.Contains(m.errMsg, "builtin") {
-		t.Fatalf("expected builtin deletion error, got %q", m.errMsg)
+	if m.errMsg != "" {
+		t.Fatalf("unexpected error hiding sole builtin model: %q", m.errMsg)
+	}
+	if len(m.models()) != 1 || !m.models()[0].Builtin {
+		t.Fatalf("expected builtin language model to reappear, got %+v", m.models())
 	}
 
 	// Add a custom language model.
@@ -261,11 +325,18 @@ func TestModelManageAndDeployLanguageModels(t *testing.T) {
 		t.Fatalf("expected 2 language models after add, got %d", len(m.models()))
 	}
 
-	// Delete newly added custom model.
+	// Hide builtin model while custom model exists, then delete custom model to restore builtin.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = next.(Model)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m = next.(Model)
-	if len(m.models()) != 1 {
-		t.Fatalf("expected 1 language model after delete, got %d", len(m.models()))
+	if len(m.models()) != 1 || m.models()[0].Name != "custom-gram" {
+		t.Fatalf("expected builtin model hidden leaving custom-gram, got %+v", m.models())
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = next.(Model)
+	if len(m.models()) != 1 || !m.models()[0].Builtin || m.models()[0].Name != "wanxiang-lts-zh-hans" {
+		t.Fatalf("expected builtin language model to reappear after deleting last model, got %+v", m.models())
 	}
 
 	// Deploy builtin language model.
@@ -469,6 +540,36 @@ func TestViewsWrapToTerminalWidth(t *testing.T) {
 		sized := next.(Model)
 		sized.activeRepo = sized.repos()[0]
 		sized.activeModel = sized.models()[0]
+		config.RecordDeployment(&sized.cfg, config.DeploymentRecord{
+			Kind:          config.DeployKindRepo,
+			Name:          sized.activeRepo.Name,
+			URL:           sized.activeRepo.URL,
+			Branch:        sized.activeRepo.Branch,
+			TargetDir:     longTarget,
+			DeployedAt:    time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+			FilesDeployed: 42,
+		})
+		config.RecordDeployment(&sized.cfg, config.DeploymentRecord{
+			Kind:          config.DeployKindModel,
+			Name:          sized.activeModel.Name,
+			URL:           sized.activeModel.DownloadURL,
+			TargetDir:     longTarget,
+			DeployedAt:    time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC),
+			FilesDeployed: 1,
+		})
+		sized.updateChecks[repoCheckKey(sized.activeRepo)] = updateCheckState{
+			info: &downloader.UpdateInfo{
+				UpdatedAt: time.Date(2026, 12, 7, 9, 30, 0, 0, time.UTC),
+				Branch:    "main",
+				CommitSHA: "abcdef1234567",
+			},
+		}
+		sized.updateChecks[modelCheckKey(sized.activeModel)] = updateCheckState{
+			info: &downloader.UpdateInfo{
+				UpdatedAt: time.Date(2026, 12, 5, 9, 30, 0, 0, time.UTC),
+			},
+		}
+		sized.lastDeployedAt = time.Date(2026, 12, 7, 15, 5, 0, 0, time.UTC)
 		sized.phase = phaseDeploying
 		sized.deployStage = "Deploying scheme files..."
 		sized.dlBytes = 2048
@@ -595,5 +696,226 @@ func TestViewDeployingShowsDownloadAndReplaceProgress(t *testing.T) {
 	depView := m.View()
 	if !strings.Contains(depView, "Replacing: ") || !strings.Contains(depView, "...") || !strings.Contains(depView, "(3 / 6 files)") {
 		t.Fatalf("expected replacing path with middle ellipsis and file count, got:\n%s", depView)
+	}
+}
+
+func runUpdateCmd(t *testing.T, cmd tea.Cmd, m Model) Model {
+	t.Helper()
+	if cmd == nil {
+		return m
+	}
+	msg := cmd()
+	switch msg := msg.(type) {
+	case tea.BatchMsg:
+		for _, sub := range msg {
+			if sub == nil {
+				continue
+			}
+			subMsg := sub()
+			if _, ok := subMsg.(updateCheckMsg); ok {
+				next, _ := m.Update(subMsg)
+				m = next.(Model)
+			}
+		}
+	case updateCheckMsg:
+		next, _ := m.Update(msg)
+		m = next.(Model)
+	}
+	return m
+}
+
+func TestModelDeployRecordsLastDeploymentAndChecksUpdates(t *testing.T) {
+	store := config.NewStore(filepath.Join(t.TempDir(), "config.json"))
+	targetDir := t.TempDir()
+
+	remoteTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	deployBefore := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	deployAfter := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	runner := &stubRunner{
+		dlDir: t.TempDir(),
+		deployRes: &deployer.Result{
+			DeployedFiles: 7,
+		},
+		repoUpdateFn: func(repo config.Repo) (*downloader.UpdateInfo, error) {
+			if repo.Name == "broken-repo" {
+				return nil, errors.New("API timeout")
+			}
+			return &downloader.UpdateInfo{
+				UpdatedAt: remoteTime,
+				Branch:    "main",
+				CommitSHA: "abcdef1234567890",
+			}, nil
+		},
+		modelUpdateFn: func(model config.LanguageModel) (*downloader.UpdateInfo, error) {
+			return &downloader.UpdateInfo{
+				UpdatedAt: remoteTime,
+			}, nil
+		},
+	}
+
+	var cfg config.Config
+	if err := config.AddCustomRepo(&cfg, config.Repo{
+		Name: "rime-ice",
+		URL:  "https://github.com/iDvel/rime-ice",
+	}); err != nil {
+		t.Fatalf("AddCustomRepo: %v", err)
+	}
+	if err := config.AddCustomRepo(&cfg, config.Repo{
+		Name: "broken-repo",
+		URL:  "https://github.com/example/broken-repo",
+	}); err != nil {
+		t.Fatalf("AddCustomRepo: %v", err)
+	}
+
+	currentNow := deployBefore
+	m := NewModel(store, cfg, targetDir, runner)
+	m.now = func() time.Time { return currentNow }
+
+	// 1. Before any deployment, manual check shows remote updated datetime without upgradable/up-to-date.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	m = next.(Model)
+	if !m.hasCheckingUpdates() {
+		t.Fatal("expected checking state immediately after pressing 'u'")
+	}
+	m = runUpdateCmd(t, cmd, m)
+	if m.hasCheckingUpdates() {
+		t.Fatal("expected checking state to clear after updateCheckMsg")
+	}
+	view := m.View()
+	wantDate := formatDateTime(remoteTime)
+	if !strings.Contains(view, wantDate) || !strings.Contains(view, "abcdef1") {
+		t.Fatalf("expected remote updated datetime %q and short SHA in view:\n%s", wantDate, view)
+	}
+	if strings.Contains(view, "Upgradable") || strings.Contains(view, "Up to date") || strings.Contains(view, "[upgradable]") || strings.Contains(view, "[up to date]") {
+		t.Fatalf("expected no upgrade status without a matching deployment record:\n%s", view)
+	}
+
+	// 2. Deploy at deployBefore (< remoteTime) -> records deployment and shows Upgradable.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	for ev := range m.deployCh {
+		next, _ = m.Update(ev)
+		m = next.(Model)
+	}
+	if m.state != viewResult || m.lastErr != nil {
+		t.Fatalf("expected successful deploy, state=%v err=%v", m.state, m.lastErr)
+	}
+	if !strings.Contains(m.View(), "Deployed At:") {
+		t.Fatalf("expected Deployed At in result view:\n%s", m.View())
+	}
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load failed: %v", err)
+	}
+	rec := config.LastRepoDeployment(loaded, m.repos()[0], targetDir)
+	if rec == nil || !rec.DeployedAt.Equal(deployBefore) || rec.FilesDeployed != 7 || rec.Branch != "main" {
+		t.Fatalf("unexpected persisted deployment record: %+v", rec)
+	}
+
+	// Return to list: oh-my-rime has matching deployment older than remoteTime -> Upgradable.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	view = m.View()
+	if !strings.Contains(view, "Upgradable") || !strings.Contains(view, "[upgradable]") {
+		t.Fatalf("expected Upgradable status when remote > last deployed:\n%s", view)
+	}
+
+	// 3. Deploy again at deployAfter (> remoteTime) -> automatically becomes Up to date.
+	currentNow = deployAfter
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	for ev := range m.deployCh {
+		next, _ = m.Update(ev)
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	view = m.View()
+	if !strings.Contains(view, "Up to date") || !strings.Contains(view, "[up to date]") {
+		t.Fatalf("expected Up to date status after newer deployment:\n%s", view)
+	}
+
+	// 4. Press 'U' to check all repos -> rime-ice (never deployed) shows updated date only, broken-repo shows check failed.
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'U'}})
+	m = next.(Model)
+	m = runUpdateCmd(t, cmd, m)
+	view = m.View()
+	if !strings.Contains(view, "[check failed]") {
+		t.Fatalf("expected [check failed] for broken-repo:\n%s", view)
+	}
+
+	// Move cursor to rime-ice (index 1): no matching deployment -> no Upgradable/Up to date in details.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = next.(Model)
+	view = m.View()
+	if !strings.Contains(view, "Last Deployed:") || !strings.Contains(view, "never") {
+		t.Fatalf("expected never deployed for rime-ice:\n%s", view)
+	}
+
+	// 5. Switch to Language Models tab, deploy at deployBefore, check update -> Upgradable.
+	currentNow = deployBefore
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	for ev := range m.deployCh {
+		next, _ = m.Update(ev)
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	m = next.(Model)
+	m = runUpdateCmd(t, cmd, m)
+	view = m.View()
+	if !strings.Contains(view, "Upgradable") || !strings.Contains(view, "[upgradable]") {
+		t.Fatalf("expected Upgradable status for language model:\n%s", view)
+	}
+}
+
+func TestRenderHelpHighlightsKeysAndWrapsCleanly(t *testing.T) {
+	if !helpKeyStyle.GetBold() {
+		t.Fatal("expected helpKeyStyle to be bold")
+	}
+	if helpKeyStyle.GetForeground() == helpLabelStyle.GetForeground() {
+		t.Fatal("expected helpKeyStyle foreground to differ from helpLabelStyle")
+	}
+	if _, hasBG := helpKeyStyle.GetBackground().(lipgloss.NoColor); !hasBG {
+		t.Fatalf("expected helpKeyStyle to have no background, got %T", helpKeyStyle.GetBackground())
+	}
+
+	m := NewModel(nil, config.Config{}, t.TempDir(), &stubRunner{})
+	m.width = 45
+	out := m.renderHelp(
+		helpBinding{"↑/↓", "navigate"},
+		helpBinding{"←/→/tab", "switch"},
+		helpBinding{"enter", "deploy"},
+		helpBinding{"u/U", "check update"},
+		helpBinding{"d/del", "delete/hide"},
+		helpBinding{"q", "quit"},
+	)
+
+	for i, line := range strings.Split(out, "\n") {
+		if w := lipgloss.Width(line); w > m.width {
+			t.Errorf("line %d exceeds width (%d > %d): %q", i+1, w, m.width, line)
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "·") || strings.HasSuffix(trimmed, "·") {
+			t.Errorf("line %d has dangling separator: %q", i+1, line)
+		}
+	}
+	for _, want := range []string{"↑/↓ navigate", "←/→/tab switch", "enter deploy", "u/U check update", "d/del delete/hide", "q quit"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected intact key-label pair %q in:\n%s", want, out)
+		}
 	}
 }

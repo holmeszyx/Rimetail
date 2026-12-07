@@ -33,6 +33,7 @@ type ProgressFunc func(Progress)
 type Result struct {
 	Dir        string
 	ArchiveURL string
+	Branch     string
 	Bytes      int64
 	Cleanup    func()
 }
@@ -126,7 +127,7 @@ func (d *Downloader) DownloadModel(ctx context.Context, model config.LanguageMod
 }
 
 func (d *Downloader) Download(ctx context.Context, repo config.Repo, onProgress ProgressFunc) (*Result, error) {
-	candidates, err := ArchiveURLs(repo)
+	candidates, err := archiveCandidates(repo)
 	if err != nil {
 		return nil, err
 	}
@@ -146,15 +147,17 @@ func (d *Downloader) Download(ctx context.Context, repo config.Repo, onProgress 
 
 	zipPath := filepath.Join(tempRoot, "scheme.zip")
 	var (
-		usedURL string
-		written int64
-		lastErr error
+		usedURL    string
+		usedBranch string
+		written    int64
+		lastErr    error
 	)
 
-	for _, archiveURL := range candidates {
-		n, status, err := downloadFile(ctx, client, archiveURL, zipPath, onProgress)
+	for _, cand := range candidates {
+		n, status, err := downloadFile(ctx, client, cand.url, zipPath, onProgress)
 		if err == nil {
-			usedURL = archiveURL
+			usedURL = cand.url
+			usedBranch = cand.branch
 			written = n
 			lastErr = nil
 			break
@@ -193,13 +196,31 @@ func (d *Downloader) Download(ctx context.Context, repo config.Repo, onProgress 
 	return &Result{
 		Dir:        schemeRoot,
 		ArchiveURL: usedURL,
+		Branch:     usedBranch,
 		Bytes:      written,
 		Cleanup:    cleanup,
 	}, nil
 }
 
+type archiveCandidate struct {
+	url    string
+	branch string
+}
+
 // ArchiveURLs resolves candidate zip download URLs for a repository.
 func ArchiveURLs(repo config.Repo) ([]string, error) {
+	candidates, err := archiveCandidates(repo)
+	if err != nil {
+		return nil, err
+	}
+	urls := make([]string, len(candidates))
+	for i, c := range candidates {
+		urls[i] = c.url
+	}
+	return urls, nil
+}
+
+func archiveCandidates(repo config.Repo) ([]archiveCandidate, error) {
 	raw := strings.TrimSpace(repo.URL)
 	if raw == "" {
 		return nil, errors.New("repository URL is empty")
@@ -217,32 +238,40 @@ func ArchiveURLs(repo config.Repo) ([]string, error) {
 	}
 
 	if strings.HasSuffix(strings.ToLower(u.Path), ".zip") {
-		return []string{raw}, nil
+		return []archiveCandidate{{url: raw, branch: strings.TrimSpace(repo.Branch)}}, nil
 	}
 
-	branches := []string{"main", "master"}
-	if b := strings.TrimSpace(repo.Branch); b != "" {
-		branches = []string{b}
-	}
-
+	branches := candidateBranches(repo)
 	cleanPath := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
 	host := strings.ToLower(u.Host)
 	base := fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, cleanPath)
 
-	urls := make([]string, 0, len(branches))
+	candidates := make([]archiveCandidate, 0, len(branches))
 	for _, branch := range branches {
 		escapedBranch := escapeBranchPath(branch)
+		var archiveURL string
 		switch {
 		case strings.Contains(host, "gitlab"):
 			repoName := path.Base(cleanPath)
-			urls = append(urls, fmt.Sprintf("%s/-/archive/%s/%s-%s.zip", base, escapedBranch, repoName, url.PathEscape(branch)))
+			archiveURL = fmt.Sprintf("%s/-/archive/%s/%s-%s.zip", base, escapedBranch, repoName, url.PathEscape(branch))
 		case strings.Contains(host, "gitee"):
-			urls = append(urls, fmt.Sprintf("%s/repository/archive/%s.zip", base, escapedBranch))
+			archiveURL = fmt.Sprintf("%s/repository/archive/%s.zip", base, escapedBranch)
 		default:
-			urls = append(urls, fmt.Sprintf("%s/archive/refs/heads/%s.zip", base, escapedBranch))
+			archiveURL = fmt.Sprintf("%s/archive/refs/heads/%s.zip", base, escapedBranch)
 		}
+		candidates = append(candidates, archiveCandidate{
+			url:    archiveURL,
+			branch: branch,
+		})
 	}
-	return urls, nil
+	return candidates, nil
+}
+
+func candidateBranches(repo config.Repo) []string {
+	if b := strings.TrimSpace(repo.Branch); b != "" {
+		return []string{b}
+	}
+	return []string{"main", "master"}
 }
 
 func escapeBranchPath(branch string) string {
