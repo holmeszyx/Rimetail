@@ -1,0 +1,15 @@
+# Build outputs
+/bin/
+/rimetail
+/rimetail.exe
+
+# Go test and coverage artifacts
+*.test
+*.out
+coverage.txt
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
